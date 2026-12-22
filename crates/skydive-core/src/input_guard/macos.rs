@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGPreflightListenEventAccess, CGRequestListenEventAccess,
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGPreflightListenEventAccess,
+    CGRequestListenEventAccess,
 };
 
 pub mod background;
@@ -29,7 +30,9 @@ pub mod borrow;
 mod inject;
 mod probe;
 pub mod secure_scan;
-pub use background::{background_windows, resolve_window, BackgroundInjector, WindowInfo};
+pub use background::{
+    background_windows, release_trees, resolve_window, BackgroundInjector, WindowInfo,
+};
 pub use borrow::{borrow_foreground, BorrowReport};
 pub use inject::{post_permission_granted, request_post_permission, MacInjector, Pacing};
 pub use probe::MacSafetyProbe;
@@ -66,7 +69,15 @@ struct Counters {
     /// The last human mouse press: a press count in the high 32 bits, the window under the
     /// pointer in the low 32. A background batch stops when the person clicks into its window.
     last_human_click: AtomicU64,
+    /// Like `last_human_ms`, for human input that can bring another app forward: a mouse press,
+    /// Return, or a key with Command, Control or Option held.
+    last_switch_ms: AtomicU64,
 }
+
+/// Input this recent means the person is using the app in front.
+const PERSON_ACTIVE: Duration = Duration::from_secs(5);
+/// How long an app may take to come forward after the input that asked for it.
+const SWITCH_LEAD: Duration = Duration::from_secs(1);
 
 /// Which window the person last clicked, for a background batch's fuse.
 #[derive(Debug, Clone)]
@@ -77,6 +88,30 @@ impl ClickWatch {
     pub fn last(&self) -> (u32, u32) {
         let v = self.0.last_human_click.load(Ordering::Acquire);
         ((v >> 32) as u32, v as u32)
+    }
+
+    /// Whether the target app being in front is the person's doing, `running` into a background
+    /// batch. The app can also bring itself forward: Safari activates itself when accessibility
+    /// acts on its page, and that stopped the batch as a takeover with nobody at the machine.
+    ///
+    /// An app in front since before the batch counts while the person is active; one that came
+    /// forward during it counts when their input could have asked for that. Moving the pointer or
+    /// typing in their own app could not.
+    pub fn person_in_front(&self, front_at_start: bool, running: Duration) -> bool {
+        let age = |stamp: &AtomicU64| match stamp.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(
+                self.0
+                    .started
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(ms - 1)),
+            ),
+        };
+        if front_at_start {
+            age(&self.0.last_human_ms).is_some_and(|a| a <= PERSON_ACTIVE)
+        } else {
+            age(&self.0.last_switch_ms).is_some_and(|a| a <= running + SWITCH_LEAD)
+        }
     }
 }
 
@@ -89,6 +124,7 @@ impl Counters {
             reenabled: AtomicU64::new(0),
             last_human_ms: AtomicU64::new(0),
             last_human_click: AtomicU64::new(0),
+            last_switch_ms: AtomicU64::new(0),
         }
     }
 }
@@ -245,6 +281,18 @@ fn raw_kind(ty: CGEventType, dx: f64, dy: f64) -> Option<RawKind> {
     }
 }
 
+/// Whether a key press can bring another app forward: a shortcut (the app switcher, Spaces, a
+/// launcher's hotkey) or Return (a launcher's choice).
+fn switching_key(ev: &CGEvent) -> bool {
+    const RETURN: i64 = 36;
+    const KEYPAD_ENTER: i64 = 76;
+    let flags = CGEvent::flags(Some(ev));
+    let code = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode);
+    flags.intersects(
+        CGEventFlags::MaskCommand | CGEventFlags::MaskControl | CGEventFlags::MaskAlternate,
+    ) || matches!(code, RETURN | KEYPAD_ENTER)
+}
+
 unsafe extern "C-unwind" fn tap_callback(
     _proxy: CGEventTapProxy,
     ty: CGEventType,
@@ -294,6 +342,14 @@ unsafe extern "C-unwind" fn tap_callback(
                 .counters
                 .last_human_click
                 .store((count << 32) | u64::from(window as u32), Ordering::Release);
+        }
+        let ours = tag == INJECT_MAGIC || tag == LEGACY_PIBOT_TAG;
+        if !ours && (press || (ty == CGEventType::KeyDown && switching_key(ev))) {
+            let ms = u64::try_from(raw.at.as_millis()).unwrap_or(u64::MAX - 1);
+            state
+                .counters
+                .last_switch_ms
+                .store(ms + 1, Ordering::Relaxed);
         }
         match catch_unwind(AssertUnwindSafe(|| state.arbiter.on_event(&raw))) {
             Ok(Verdict::SelfInjected) => {

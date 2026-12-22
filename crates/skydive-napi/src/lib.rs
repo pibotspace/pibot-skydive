@@ -50,11 +50,24 @@ mod plat {
         listen_permission_granted, post_permission_granted, request_listen_permission,
         request_post_permission, InputListener, MacInjector as Injector, MacSafetyProbe as Probe,
     };
-    /// Only Windows presses and Linux focuses can hand their window the foreground.
-    pub fn returning_foreground() -> bool {
-        false
+    /// Whether the target app being in front is the person's doing (see
+    /// [`ClickWatch::person_in_front`]).
+    pub fn person_in_front(
+        clicks: &ClickWatch,
+        front_at_start: bool,
+        running: std::time::Duration,
+    ) -> bool {
+        clicks.person_in_front(front_at_start, running)
     }
 }
+/// A press (Windows) or focus (Linux) handing back the foreground it was given is not the person
+/// bringing the app forward; anything else is.
+#[cfg(any(windows, target_os = "linux"))]
+fn person_in_front(_: &plat::ClickWatch, _: bool, _: std::time::Duration) -> bool {
+    !plat::returning_foreground()
+}
+#[cfg(target_os = "macos")]
+use plat::person_in_front;
 #[cfg(windows)]
 mod plat {
     pub use skydive_core::input_guard::windows::{
@@ -224,7 +237,8 @@ impl SkydiveEngine {
         }
     }
 
-    /// Stops the listener; the fuse trips (no injection without a guard).
+    /// Stops the listener; the fuse trips (no injection without a guard). On macOS, apps whose
+    /// accessibility tree was switched on for the agent have it switched off again.
     #[napi]
     pub fn stop(&mut self) {
         #[cfg(skydive_guard)]
@@ -235,6 +249,8 @@ impl SkydiveEngine {
             .trip(skydive_core::input_guard::TripReason::HostStop);
         self.background_fuse
             .trip(skydive_core::input_guard::TripReason::HostStop);
+        #[cfg(target_os = "macos")]
+        skydive_core::input_guard::macos::release_trees();
     }
 
     /// Replaces the set of process IDs the agent may act on.
@@ -522,11 +538,12 @@ impl Task for RunBackgroundBatchTask {
                 std::thread::spawn(move || {
                     let probe = plat::Probe::new(std::iter::empty());
                     let (seen, _) = clicks.last();
+                    let started = std::time::Instant::now();
+                    let front_at_start = probe.frontmost_pid() == Some(pid);
                     while !done.load(Ordering::Acquire) {
                         let (count, clicked) = clicks.last();
-                        // A press (Windows) or focus (Linux) handing back the foreground it was given is not
-                        // the person bringing the app forward.
-                        if (probe.frontmost_pid() == Some(pid) && !plat::returning_foreground())
+                        if (probe.frontmost_pid() == Some(pid)
+                            && person_in_front(&clicks, front_at_start, started.elapsed()))
                             || (count != seen && clicked == window)
                         {
                             fuse.trip(TripReason::UserInput);

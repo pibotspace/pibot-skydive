@@ -168,10 +168,9 @@ fn flag(element: &CFType, name: &'static str) -> Option<bool> {
 /// attribute refuse it, which changes nothing). When that switches it on, the tree shows at
 /// once but for about two seconds every press returns success and does nothing (measured on
 /// an Electron page, 2.0-2.1 s, whether the app had just started or not): wait that out, once
-/// per app process.
+/// per app process. [`release_trees`] switches it off again: left on, a large app keeps
+/// rebuilding its tree for as long as it runs.
 fn wake_tree(pid: i32, app: &CFType) {
-    // Electron does not read the attribute back: remember which processes were woken.
-    static WOKEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     {
         let mut woken = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
         if woken.contains(&pid) || flag(app, "AXManualAccessibility") == Some(true) {
@@ -181,6 +180,23 @@ fn wake_tree(pid: i32, app: &CFType) {
     }
     if set(app, "AXManualAccessibility", CFBoolean::new(true)).is_ok() {
         thread::sleep(TREE_WAKE);
+    }
+}
+
+/// Processes whose tree this process switched on. Electron does not read the attribute back.
+static WOKEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Switches off the accessibility trees `wake_tree` switched on, except in an app that a screen
+/// reader is using. Call it when the agent stops working; the next use wakes them again.
+pub fn release_trees() {
+    let woken = std::mem::take(&mut *WOKEN.lock().unwrap_or_else(|e| e.into_inner()));
+    for pid in woken {
+        let Some(app) = application(pid) else {
+            continue;
+        };
+        if flag(&app, "AXEnhancedUserInterface") != Some(true) {
+            let _ = set(&app, "AXManualAccessibility", CFBoolean::new(false));
+        }
     }
 }
 
