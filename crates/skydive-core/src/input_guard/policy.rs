@@ -20,6 +20,24 @@ pub trait SafetyProbe {
     fn frontmost_pid(&self) -> Option<i32>;
     /// Whether secure keyboard entry (e.g. a focused password field) is active.
     fn secure_input_active(&self) -> bool;
+    /// Why keys would be refused for what has the focus, `None` when they are allowed. A probe
+    /// that can only answer yes or no keeps this default; one that can tell a password field
+    /// from a focus it cannot read at all says which, so the refusal names the cause the person
+    /// can fix (on Linux: accessibility turned off, not a password field).
+    fn keyboard_block(&self) -> Option<KeyboardBlock> {
+        self.secure_input_active()
+            .then_some(KeyboardBlock::SecureInput)
+    }
+}
+
+/// Why keyboard input is refused before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardBlock {
+    /// Secure entry is active: a password field or prompt has the focus.
+    SecureInput,
+    /// Nothing can say what has the focus (no accessibility answer), so it may be a password
+    /// field: refused the same way, under its own name.
+    FocusUnreadable,
 }
 
 /// Shared, updatable policy; clones see the same policy.
@@ -90,8 +108,16 @@ fn check_point(policy: &Policy, probe: &impl SafetyProbe, at: Point) -> Result<(
 /// Returns `Err(PolicyDenied)` unless secure input is inactive and the
 /// frontmost app is granted.
 fn check_keyboard(policy: &Policy, probe: &impl SafetyProbe) -> Result<()> {
-    if probe.secure_input_active() {
-        return Err(Error::PolicyDenied("secure input active".to_string()));
+    match probe.keyboard_block() {
+        Some(KeyboardBlock::SecureInput) => {
+            return Err(Error::PolicyDenied("secure input active".to_string()))
+        }
+        Some(KeyboardBlock::FocusUnreadable) => {
+            return Err(Error::PolicyDenied(
+                "keyboard focus unreadable: accessibility unavailable".to_string(),
+            ))
+        }
+        None => {}
     }
     let pid = probe
         .frontmost_pid()

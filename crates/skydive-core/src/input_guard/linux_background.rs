@@ -27,6 +27,7 @@
 //! its windows are on an X11 screen), and the X client window's place on the root turns them
 //! into root coordinates.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -612,17 +613,41 @@ impl BackgroundInjector {
         self.tree.as_ref().expect("reached before")
     }
 
+    /// Gives `field` the focus inside its window. Chromium activates the whole window when a
+    /// field is focused through AT-SPI (measured: the page came over the person's window), so
+    /// when another window was in front and the target came forward, the front goes straight
+    /// back to that window; the background fuse ignores that moment
+    /// ([`returning_foreground`]) instead of taking it for the person bringing the app forward.
+    fn focusing(&mut self, field: &Element) {
+        let grab = |t: &Tree| {
+            let _: zbus::Result<bool> = t.bus.call(field, COMPONENT, "GrabFocus", &());
+        };
+        let before = self.x.as_ref().and_then(|x| x.active());
+        let Some(before) = before.filter(|w| *w != self.window) else {
+            grab(self.tree());
+            return;
+        };
+        RETURNING_FOREGROUND.store(true, Ordering::Release);
+        grab(self.tree());
+        let x = self.x.as_ref().expect("reached before");
+        if wait_within(ACTIVATION_WITHIN, || x.active() == Some(self.window)) {
+            let _ = activate(x, before, self.window);
+            wait_within(RETURN_WITHIN, || x.active() == Some(before));
+        }
+        RETURNING_FOREGROUND.store(false, Ordering::Release);
+    }
+
     fn click(&mut self, at: Point) -> Result<()> {
         let (e, _) = self.hit(at)?;
         let t = self.tree();
         let line = t.lineage(&e, ANCESTORS);
-        if let Some(field) = line.iter().find(|x| t.is_text_field(x)) {
+        if let Some(field) = line.iter().find(|x| t.is_text_field(x)).cloned() {
             // The focus inside the window; whether the toolkit says it took it changes nothing,
             // the keys that follow go to this field either way.
-            let _: zbus::Result<bool> = t.bus.call(field, COMPONENT, "GrabFocus", &());
+            self.focusing(&field);
             self.focus = Some(field.clone());
             *LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((self.pid, self.window, field.clone()));
+                Some((self.pid, self.window, field));
             return Ok(());
         }
         let controls = t.controls(&e);
@@ -958,6 +983,20 @@ pub struct BorrowReport {
 }
 
 const SWITCH_WITHIN: Duration = Duration::from_millis(1500);
+/// How long a focus may take to bring its window forward, for the front to be handed back.
+const ACTIVATION_WITHIN: Duration = Duration::from_millis(150);
+/// How long the window that was in front gets to come back after a focus raised the target.
+const RETURN_WITHIN: Duration = Duration::from_millis(500);
+
+/// Set while a background focus may have raised its window and the front is being handed back
+/// (see [`BackgroundInjector::focusing`]).
+static RETURNING_FOREGROUND: AtomicBool = AtomicBool::new(false);
+
+/// Whether a background focus is handing the front back right now: the background fuse must not
+/// take its target coming forward then for the person bringing it to the front.
+pub fn returning_foreground() -> bool {
+    RETURNING_FOREGROUND.load(Ordering::Acquire)
+}
 const SWITCH_POLL: Duration = Duration::from_millis(10);
 const SETTLE: Duration = Duration::from_millis(60);
 /// `_NET_ACTIVE_WINDOW` source indication of a pager: window managers apply no focus-stealing

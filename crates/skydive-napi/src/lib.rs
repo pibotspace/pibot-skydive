@@ -50,7 +50,7 @@ mod plat {
         listen_permission_granted, post_permission_granted, request_listen_permission,
         request_post_permission, InputListener, MacInjector as Injector, MacSafetyProbe as Probe,
     };
-    /// Only Windows presses can hand their window the foreground (see the Windows module).
+    /// Only Windows presses and Linux focuses can hand their window the foreground.
     pub fn returning_foreground() -> bool {
         false
     }
@@ -75,16 +75,12 @@ mod plat {
 mod plat {
     pub use skydive_core::input_guard::linux::{
         background_windows, borrow_foreground, listen_permission_granted, post_permission_granted,
-        BackgroundInjector, ClickWatch, InputListener, LinuxInjector as Injector,
-        LinuxSafetyProbe as Probe,
+        returning_foreground, BackgroundInjector, ClickWatch, InputListener,
+        LinuxInjector as Injector, LinuxSafetyProbe as Probe,
     };
     /// X11 has no prompt for XInput2 or XTEST.
     pub fn request_listen_permission() -> bool {
         listen_permission_granted()
-    }
-    /// Only Windows presses can hand their window the foreground (see the Windows module).
-    pub fn returning_foreground() -> bool {
-        false
     }
     /// See `request_listen_permission`.
     pub fn request_post_permission() -> bool {
@@ -528,7 +524,7 @@ impl Task for RunBackgroundBatchTask {
                     let (seen, _) = clicks.last();
                     while !done.load(Ordering::Acquire) {
                         let (count, clicked) = clicks.last();
-                        // A Windows press handing back the foreground it was given is not
+                        // A press (Windows) or focus (Linux) handing back the foreground it was given is not
                         // the person bringing the app forward.
                         if (probe.frontmost_pid() == Some(pid) && !plat::returning_foreground())
                             || (count != seen && clicked == window)

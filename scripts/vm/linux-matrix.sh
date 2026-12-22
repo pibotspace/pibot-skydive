@@ -9,6 +9,8 @@ share="$1"
 # read-only to it, cannot lock it and only shows "Firefox is already running, but is not
 # responding" (AppArmor denies the lock file). Use the account's real home.
 export HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+# Snap apps (Chromium, Firefox) live in /snap/bin, which a non-login shell may not have.
+export PATH="$PATH:/snap/bin"
 # The session bus lives where a desktop session keeps it, $XDG_RUNTIME_DIR/bus. Snap apps
 # (Ubuntu's Firefox) have a private /tmp, so a dbus-run-session bus under /tmp is out of their
 # reach: Firefox then never appears on the accessibility bus and every keystroke is refused.
@@ -48,6 +50,9 @@ sleep 1
 # A fresh Firefox profile per run, inside the snap's own home (a snap cannot use a profile
 # elsewhere): no restored session from the last run's kill, no first-run or "updated" pages.
 export SKYDIVE_FIREFOX_PROFILE="$HOME/snap/firefox/common/skydive-matrix"
+# The same for Chromium (also a snap on Ubuntu): a fresh profile inside its own home.
+export SKYDIVE_CHROMIUM_PROFILE="$HOME/snap/chromium/common/skydive-matrix"
+rm -rf "$SKYDIVE_CHROMIUM_PROFILE"; mkdir -p "$SKYDIVE_CHROMIUM_PROFILE"
 rm -rf "$SKYDIVE_FIREFOX_PROFILE"; mkdir -p "$SKYDIVE_FIREFOX_PROFILE"
 cat > "$SKYDIVE_FIREFOX_PROFILE/user.js" <<'PREFS'
 user_pref("browser.aboutwelcome.enabled", false);
@@ -62,7 +67,7 @@ user_pref("app.update.auto", false);
 PREFS
 ./node/bin/node app-matrix.mjs "$d/skydive.node" "${targets[@]}"
 rc=$?
-pkill -f firefox 2>/dev/null; pkill -f gnome-text-editor 2>/dev/null; pkill -f gedit 2>/dev/null
+pkill -f firefox 2>/dev/null; pkill -f chromium 2>/dev/null; pkill -f gnome-text-editor 2>/dev/null; pkill -f gedit 2>/dev/null
 kill $wm $xvfb 2>/dev/null
 [[ -n "$bus" ]] && kill "$bus" 2>/dev/null
 exit $rc

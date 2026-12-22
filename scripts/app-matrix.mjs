@@ -358,8 +358,14 @@ function openBrowser(target) {
     macChromium = spawn(cmd, [...args, url], { stdio: "ignore" });
     return;
   }
-  if (target === "chromium")
-    return spawn("chromium", ["--force-renderer-accessibility", "--no-first-run", "--new-window", url], { detached: true, stdio: "ignore" }).unref();
+  if (target === "chromium") {
+    // A profile of the test's own (SKYDIVE_CHROMIUM_PROFILE; the VM script puts it inside the
+    // snap's home), and --no-sandbox only when the test runs as root, which Chromium requires;
+    // --test-type drops the warning bar that flag adds, which would push the page down.
+    const own = process.env.SKYDIVE_CHROMIUM_PROFILE ? [`--user-data-dir=${process.env.SKYDIVE_CHROMIUM_PROFILE}`] : [];
+    const root = process.getuid?.() === 0 ? ["--no-sandbox", "--test-type"] : [];
+    return spawn("chromium", [...own, ...root, "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check", "--new-window", url], { detached: true, stdio: ["ignore", browserLog(), browserLog()] }).unref();
+  }
   throw new Error(`unknown browser ${target}`);
 }
 
@@ -598,7 +604,7 @@ function activateFromOutside(pid, windowId) {
 async function background(target) {
   console.log(`\n== bg-${target}`);
   if (["notepad", "texteditor"].includes(target)) return backgroundEditor(target);
-  if (!mac && !["edge", "firefox"].includes(target)) return check(`bg-${target}`, "ran", false, `no background target ${target} here`);
+  if (!mac && !["edge", "firefox", "chromium"].includes(target)) return check(`bg-${target}`, "ran", false, `no background target ${target} here`);
   state = null;
   trips = [];
   page = Date.now();
@@ -701,10 +707,11 @@ async function background(target) {
   if (os !== "win32") {
     await step("scroll a strip right 5 lines", [{ type: "scroll", ...P(a.h), dx: 5 }], (s) => s.hx >= 150 && s.hx <= 480);
     await step("click a text field (focus)", [{ type: "click", ...P(a.t) }], (s) => s.f === "t");
-    if (target === "firefox") {
+    if (target === "firefox" || (target === "chromium" && os === "linux")) {
       // A background Firefox page answers AT-SPI's text edits with success and keeps its text
-      // (see core linux_background.rs): refused, with nothing typed, for a borrow.
-      await step("typing needs the foreground (Firefox keeps its text)", [{ type: "type", text: TEXT }], () => true, "failed");
+      // (see core linux_background.rs), and Chromium on Linux exposes no editable text for a
+      // page's field: refused, with nothing typed, for a borrow.
+      await step("typing needs the foreground", [{ type: "type", text: TEXT }], () => true, "failed");
       check(name, "nothing was typed", state.t === "", `text "${state.t}"`);
     } else {
       await step("type (CJK, emoji), read back", [{ type: "type", text: TEXT }], (s) => s.t === TEXT && s.inputs >= 1);

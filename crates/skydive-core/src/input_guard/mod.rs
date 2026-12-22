@@ -22,5 +22,5 @@ pub use arbiter::{
 };
 pub use background_logic::Rect;
 pub use fuse::{Fuse, FuseState, TripReason};
-pub use policy::{check_action, GuardedInjector, Policy, PolicyHandle, SafetyProbe};
+pub use policy::{check_action, GuardedInjector, KeyboardBlock, Policy, PolicyHandle, SafetyProbe};
 pub use runner::{run_batch, BatchOutcome, BatchReport, Injector};

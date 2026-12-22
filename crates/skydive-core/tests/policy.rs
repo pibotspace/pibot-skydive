@@ -1,8 +1,8 @@
 //! 注入前安全检查：目标窗口授权、键盘焦点授权、安全输入保护。
 
 use skydive_core::input_guard::{
-    check_action, run_batch, Action, BatchOutcome, Fuse, GuardedInjector, Injector, Modifiers,
-    MouseButton, Point, Policy, PolicyHandle, SafetyProbe,
+    check_action, run_batch, Action, BatchOutcome, Fuse, GuardedInjector, Injector, KeyboardBlock,
+    Modifiers, MouseButton, Point, Policy, PolicyHandle, SafetyProbe,
 };
 use skydive_core::Error;
 
@@ -27,6 +27,24 @@ impl SafetyProbe for FakeProbe {
     }
     fn secure_input_active(&self) -> bool {
         self.secure
+    }
+}
+
+/// 看不到焦点的探针（例如 Linux 上无障碍接口没开）：拒绝键盘输入，但原因不是密码框。
+struct UnreadableFocus;
+
+impl SafetyProbe for UnreadableFocus {
+    fn window_owner_at(&self, _at: Point) -> Option<i32> {
+        Some(1)
+    }
+    fn frontmost_pid(&self) -> Option<i32> {
+        Some(1)
+    }
+    fn secure_input_active(&self) -> bool {
+        true
+    }
+    fn keyboard_block(&self) -> Option<KeyboardBlock> {
+        Some(KeyboardBlock::FocusUnreadable)
     }
 }
 
@@ -228,4 +246,23 @@ fn denied_action_fails_batch_without_tripping() {
 fn policy_handle_is_shareable_across_threads() {
     fn assert_bounds<T: Send + Sync + Clone + 'static>() {}
     assert_bounds::<PolicyHandle>();
+}
+
+#[test]
+fn unreadable_focus_blocks_keyboard_under_its_own_name() {
+    let policy = Policy::new([1]);
+    let want = "keyboard focus unreadable: accessibility unavailable";
+    assert_eq!(
+        denied(check_action(
+            &policy,
+            &UnreadableFocus,
+            &Action::TypeText("hunter2".to_string())
+        )),
+        want
+    );
+    assert_eq!(
+        denied(check_action(&policy, &UnreadableFocus, &key())),
+        want
+    );
+    assert!(check_action(&policy, &UnreadableFocus, &click(50.0)).is_ok());
 }

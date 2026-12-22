@@ -30,13 +30,16 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
 use super::fuse::TripReason;
-use super::{Action, Fuse, Injector, Modifiers, MouseButton, Point, SafetyProbe, INJECT_MAGIC};
+use super::{
+    Action, Fuse, Injector, KeyboardBlock, Modifiers, MouseButton, Point, SafetyProbe, INJECT_MAGIC,
+};
 use crate::{Error, Result};
 
 #[path = "linux_background.rs"]
 pub mod background;
 pub use background::{
-    background_windows, borrow_foreground, BackgroundInjector, BorrowReport, ClickWatch, WindowInfo,
+    background_windows, borrow_foreground, returning_foreground, BackgroundInjector, BorrowReport,
+    ClickWatch, WindowInfo,
 };
 
 /// How long [`InputListener::start`] waits for the listener thread to come up.
@@ -549,8 +552,7 @@ impl LinuxInjector {
             if self.tripped() {
                 return Ok(());
             }
-            self.fake(BUTTON_PRESS, b, 0, 0)?;
-            self.fake(BUTTON_RELEASE, b, 0, 0)?;
+            self.press_button(b)?;
             if n < count {
                 thread::sleep(self.pacing.between_clicks);
             }
@@ -564,18 +566,35 @@ impl LinuxInjector {
         }
         self.move_to(from)?;
         let b = button_number(button);
-        self.fake(BUTTON_PRESS, b, 0, 0)?;
+        let pressed = self.fake(BUTTON_PRESS, b, 0, 0);
+        let moved = pressed.and_then(|()| self.drag_path(from, to));
+        // Never leave the button held down: not when the person takes over, and not when a move
+        // fails half way (the press may have gone out even when it reported an error).
+        let released = self.fake(BUTTON_RELEASE, b, 0, 0);
+        moved.and(released)
+    }
+
+    /// The moves of a drag with the button down; stops early, without error, on takeover.
+    fn drag_path(&mut self, from: Point, to: Point) -> Result<()> {
         let steps = self.pacing.drag_steps;
         for i in 1..=steps {
             if self.tripped() {
-                // Never leave the button held down.
-                return self.fake(BUTTON_RELEASE, b, 0, 0);
+                return Ok(());
             }
             self.move_to(drag_point(from, to, i, steps))?;
         }
         self.move_to(to)?;
         thread::sleep(self.pacing.before_release);
-        self.fake(BUTTON_RELEASE, b, 0, 0)
+        Ok(())
+    }
+
+    /// One press and release of `button`. The release is sent even when the press reported an
+    /// error, which may come after the event already went out: a button left down by XTEST
+    /// would turn the person's next pointer moves into a drag.
+    fn press_button(&mut self, button: u8) -> Result<()> {
+        let pressed = self.fake(BUTTON_PRESS, button, 0, 0);
+        let released = self.fake(BUTTON_RELEASE, button, 0, 0);
+        pressed.and(released)
     }
 
     fn scroll(&mut self, at: Point, dx: i32, dy: i32) -> Result<()> {
@@ -585,8 +604,7 @@ impl LinuxInjector {
                 if self.tripped() {
                     return Ok(());
                 }
-                self.fake(BUTTON_PRESS, button, 0, 0)?;
-                self.fake(BUTTON_RELEASE, button, 0, 0)?;
+                self.press_button(button)?;
             }
         }
         Ok(())
@@ -1110,20 +1128,28 @@ impl SafetyProbe for LinuxSafetyProbe {
     /// (AT-SPI). Fails closed: no display, no accessibility answer, an app that publishes
     /// nothing.
     fn secure_input_active(&self) -> bool {
+        self.keyboard_block().is_some()
+    }
+
+    /// Tells a password field from a focus nothing can read: both refuse keys, but only the
+    /// second is fixed by turning accessibility on (or by an app that publishes its tree).
+    fn keyboard_block(&self) -> Option<KeyboardBlock> {
         let Some(x) = self.x() else {
-            return true;
+            return Some(KeyboardBlock::FocusUnreadable);
         };
-        let Some(active) = x.active() else {
-            return false;
-        };
+        let active = x.active()?;
         let class = x.class(active);
         if PASSWORD_PROMPTS.iter().any(|p| class.contains(p)) {
-            return true;
+            return Some(KeyboardBlock::SecureInput);
         }
         let Some(pid) = x.pid(active) else {
-            return true;
+            return Some(KeyboardBlock::FocusUnreadable);
         };
-        self.focus_of(pid) != Focus::NotSecure
+        match self.focus_of(pid) {
+            Focus::NotSecure => None,
+            Focus::Secure => Some(KeyboardBlock::SecureInput),
+            Focus::Unknown => Some(KeyboardBlock::FocusUnreadable),
+        }
     }
 }
 
