@@ -114,6 +114,7 @@ bash scripts/check-windows.sh    # cross-builds with cargo-xwin, runs in a Paral
 bash scripts/check-linux.sh      # cross-builds with cargo-zigbuild, runs in a Parallels Linux VM
 node scripts/app-matrix.mjs <path/to/skydive.node> safari chromium textedit   # real apps (macOS)
 bash scripts/check-apps-vm.sh windows|linux                                 # real apps in a VM
+node bench/suite/run.mjs --dry-run                                          # desktop task suite, no GUI
 ```
 
 The macOS end-to-end tests need Input Monitoring for the terminal, and on macOS 27.3 also
@@ -126,9 +127,11 @@ crates/skydive-core/   Rust core: input_guard (fuse, arbiter, injectors, backgro
                        probes), capture (streams, diffs, latest frame), protocol
 crates/skydive-napi/   Node-API binding loaded by Pi Bot
 scripts/               checks, real-app matrix, VM helpers, demo
-docs/                  architecture (English and Chinese)
+bench/suite/           desktop task suite for computer-use agents
+docs/                  architecture and task suite (English and Chinese)
 ```
 
 ## Docs
 
 - [Architecture](docs/architecture.md) · [架构](docs/architecture.zh-CN.md)
+- [Desktop task suite](docs/benchmark.md) · [桌面任务集](docs/benchmark.zh-CN.md)

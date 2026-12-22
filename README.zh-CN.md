@@ -92,6 +92,7 @@ bash scripts/check-windows.sh    # 用 cargo-xwin 交叉编译，在 Parallels �
 bash scripts/check-linux.sh      # 用 cargo-zigbuild 交叉编译，在 Parallels 的 Linux 虚拟机里运行
 node scripts/app-matrix.mjs <skydive.node 路径> safari chromium textedit   # 真实应用（macOS）
 bash scripts/check-apps-vm.sh windows|linux                               # 虚拟机里的真实应用
+node bench/suite/run.mjs --dry-run                                        # 桌面任务集，不碰界面
 ```
 
 macOS 端到端测试需要给终端授予“输入监控”；在 macOS 27.3 上发送合成事件还需要 “System & App Protection Override”。
@@ -103,9 +104,11 @@ crates/skydive-core/   Rust 核心：input_guard（熔断、仲裁、注入、�
                        capture（采流、帧差、最新帧）、protocol
 crates/skydive-napi/   Pi Bot 加载的 Node-API 绑定
 scripts/               检查脚本、真实应用测试、虚拟机工具、演示
-docs/                  架构文档（中英文）
+bench/suite/           电脑操作智能体的桌面任务集
+docs/                  架构文档和桌面任务集（中英文）
 ```
 
 ## 文档
 
 - [架构](docs/architecture.zh-CN.md) · [Architecture](docs/architecture.md)
+- [桌面任务集](docs/benchmark.zh-CN.md) · [Desktop task suite](docs/benchmark.md)
