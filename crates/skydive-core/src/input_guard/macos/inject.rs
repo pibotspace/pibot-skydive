@@ -8,7 +8,9 @@
 //! not an option when no plain keyboard layout is enabled, so the text is pasted instead: the
 //! pasteboard is saved, the text is put there marked transient and concealed (clipboard
 //! managers skip it), Cmd+V is posted, and the old contents come back once the app has read
-//! it. Line breaks are still Return key presses, so a typed "\n" keeps its meaning.
+//! it. Line breaks are still Return key presses, so a typed "\n" keeps its meaning. Nothing is
+//! pasted while the focused element is known to take no text (Cmd+V is a command there). Text of
+//! digits only is pressed key by key instead, which input methods let through.
 
 use std::ffi::c_void;
 use std::thread;
@@ -25,7 +27,7 @@ use objc2_core_graphics::{
     CGPreflightPostEventAccess, CGRequestPostEventAccess, CGScrollEventUnit,
 };
 
-use super::probe::focus_mark;
+use super::probe::{focus_mark, focus_takes_text};
 use crate::input_guard::{Action, Fuse, Injector, Modifiers, MouseButton, Point, INJECT_MAGIC};
 use crate::{Error, Result};
 
@@ -197,6 +199,18 @@ impl MacInjector {
 
     fn type_text(&self, text: &str) -> Result<()> {
         if !keyboard_layout_active() {
+            // Digits go in as key presses: input methods pass them through when nothing is
+            // being composed, and a field that takes no paste takes them (a date field's
+            // segments). Punctuation does not: Chinese input methods turn it full width.
+            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+                for c in text.chars() {
+                    if self.tripped() {
+                        return Ok(());
+                    }
+                    self.key(c.encode_utf8(&mut [0; 4]), Modifiers::default())?;
+                }
+                return Ok(());
+            }
             return self.paste_text(text);
         }
         for chunk in utf16_chunks(text, 20) {
@@ -239,6 +253,13 @@ impl MacInjector {
     }
 
     fn paste(&self, text: &str) -> Result<()> {
+        // Typed characters that miss a text field go nowhere much; a paste that misses one is
+        // whatever the app does with Cmd+V (Finder adds the text to the folder as a file).
+        if focus_takes_text() == Some(false) {
+            return Err(Error::InjectionFailed(
+                "the focused element takes no text: nothing pasted".into(),
+            ));
+        }
         let board = NSPasteboard::generalPasteboard();
         let saved = save_pasteboard(&board);
         board.clearContents();

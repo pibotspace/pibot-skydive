@@ -27,11 +27,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGPoint,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect,
 };
 use objc2_core_graphics::{
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID, CGEvent,
-    CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
+    kCGWindowOwnerPID, CGEvent, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+    CGWindowListOption,
 };
 
 use super::background::{application, on_current_space, perform, resolve_window, set, window_id};
@@ -94,21 +95,32 @@ fn set_frontmost(pid: i32) -> bool {
     application(pid).is_some_and(|app| set(&app, "AXFrontmost", CFBoolean::new(true)).is_ok())
 }
 
-/// The frontmost normal (layer 0) on-screen window, as (owner pid, window id), skipping this
-/// process's own windows and invisible (fully transparent) ones.
-fn front_window() -> Option<(i32, u32)> {
+/// A normal (layer 0) on-screen window, as the window server lists it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ListedWindow {
+    pid: i32,
+    id: u32,
+    bounds: CGRect,
+}
+
+/// The normal (layer 0) on-screen windows, front to back, skipping this process's own windows
+/// and invisible (fully transparent) ones.
+fn normal_windows() -> Vec<ListedWindow> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return Vec::new();
+    };
     // SAFETY: CGWindowListCopyWindowInfo returns an array of CFDictionary<CFString, CFType>.
     let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { list.cast_unchecked() };
     // SAFETY: reading immutable CoreGraphics globals.
-    let (pid_key, layer_key, number_key, alpha_key) = unsafe {
+    let (pid_key, layer_key, number_key, alpha_key, bounds_key) = unsafe {
         (
             kCGWindowOwnerPID,
             kCGWindowLayer,
             kCGWindowNumber,
             kCGWindowAlpha,
+            kCGWindowBounds,
         )
     };
     let own = i32::try_from(std::process::id()).ok();
@@ -116,16 +128,69 @@ fn front_window() -> Option<(i32, u32)> {
         dict.get(key)?.downcast::<CFNumber>().ok()
     };
     let int = |dict: &CFDictionary<CFString, CFType>, key: &CFString| num(dict, key)?.as_i64();
-    list.iter().find_map(|dict| {
-        let pid = i32::try_from(int(&dict, pid_key)?).ok()?;
-        let alpha = num(&dict, alpha_key)
-            .and_then(|a| a.as_f64())
-            .unwrap_or(1.0);
-        if int(&dict, layer_key)? != 0 || Some(pid) == own || alpha <= 0.0 {
-            return None;
-        }
-        Some((pid, u32::try_from(int(&dict, number_key)?).ok()?))
-    })
+    list.iter()
+        .filter_map(|dict| {
+            let pid = i32::try_from(int(&dict, pid_key)?).ok()?;
+            let alpha = num(&dict, alpha_key)
+                .and_then(|a| a.as_f64())
+                .unwrap_or(1.0);
+            if int(&dict, layer_key)? != 0 || Some(pid) == own || alpha <= 0.0 {
+                return None;
+            }
+            let bounds_dict = dict.get(bounds_key)?.downcast::<CFDictionary>().ok()?;
+            let mut bounds = CGRect::default();
+            // SAFETY: `bounds_dict` is a CGRect dictionary representation and `bounds` a valid
+            // out pointer for the duration of the call.
+            if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds_dict), &mut bounds) } {
+                return None;
+            }
+            Some(ListedWindow {
+                pid,
+                id: u32::try_from(int(&dict, number_key)?).ok()?,
+                bounds,
+            })
+        })
+        .collect()
+}
+
+/// Whether `inner` lies within `outer` and covers at most a quarter of it: a field editor, a
+/// popover or a small panel the app put over the window, not another document window.
+fn small_inside(inner: &CGRect, outer: &CGRect) -> bool {
+    inner.origin.x >= outer.origin.x
+        && inner.origin.y >= outer.origin.y
+        && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+        && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height
+        && inner.size.width * inner.size.height <= outer.size.width * outer.size.height / 4.0
+}
+
+/// Where window `window` of app `pid` stands in `list` (front to back): `Some(true)` when only
+/// the app's own small windows inside it are in front of it, `Some(false)` when something else
+/// is, `None` when it is not listed.
+///
+/// Finder edits a file name in a small window of its own over the folder window. Raising the
+/// folder window over that editor ended the edit: the rename then took no text, and the text
+/// pasted after it went to the file list (a clipping file in the folder).
+fn front_but_own_children(list: &[ListedWindow], pid: i32, window: u32) -> Option<bool> {
+    let target = list.iter().find(|w| w.id == window)?;
+    Some(
+        list.iter()
+            .take_while(|w| w.id != window)
+            .all(|w| w.pid == pid && small_inside(&w.bounds, &target.bounds)),
+    )
+}
+
+/// Whether the app's own small windows inside the target sit right above it (an edit in
+/// progress, a popover), so raising the target would put it over them.
+fn has_children_in_front(list: &[ListedWindow], pid: i32, window: u32) -> bool {
+    let Some(at) = list.iter().position(|w| w.id == window) else {
+        return false;
+    };
+    let target = &list[at];
+    list[..at]
+        .iter()
+        .rev()
+        .take_while(|w| w.pid == pid)
+        .any(|w| small_inside(&w.bounds, &target.bounds))
 }
 
 fn wait_until(done: impl FnMut() -> bool) -> bool {
@@ -191,9 +256,13 @@ pub fn borrow_foreground<R>(
     let target = resolve_window(pid, window)
         .ok_or_else(|| Error::InjectionFailed(format!("window {window} of pid {pid} not found")))?;
     let other_space = !on_current_space(pid, window);
-    // Which window comes forward with the app; an app without these still comes forward.
-    let _ = set(&target, "AXMain", CFBoolean::new(true));
-    let _ = perform(&target, "AXRaise");
+    // Which window comes forward with the app; an app without these still comes forward. Over
+    // the app's own small windows (an edit in progress) activation alone brings both forward.
+    let keep_children = has_children_in_front(&normal_windows(), pid, window);
+    if !keep_children {
+        let _ = set(&target, "AXMain", CFBoolean::new(true));
+        let _ = perform(&target, "AXRaise");
+    }
     if !set_frontmost(pid) {
         return Err(Error::InjectionFailed(format!(
             "pid {pid} could not be brought forward"
@@ -226,12 +295,12 @@ pub fn borrow_foreground<R>(
     // After a window-targeted background click the window could stay under Finder's for some
     // hundreds of ms with its app already active; asking again brought it up.
     let uncovering = Instant::now();
-    while !taken() {
+    let uncovered = || front_but_own_children(&normal_windows(), pid, window) == Some(true);
+    while !taken() && !uncovered() {
         let _ = set(&target, "AXMain", CFBoolean::new(true));
         let _ = perform(&target, "AXRaise");
-        if wait_within(RAISE_AGAIN, || {
-            taken() || front_window() == Some((pid, window))
-        }) || uncovering.elapsed() >= UNCOVER_WITHIN
+        if wait_within(RAISE_AGAIN, || taken() || uncovered())
+            || uncovering.elapsed() >= UNCOVER_WITHIN
         {
             break;
         }

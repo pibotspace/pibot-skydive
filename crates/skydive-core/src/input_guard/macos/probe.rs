@@ -278,6 +278,34 @@ pub(crate) fn focus_mark() -> Option<FocusMark> {
     (range.is_some() || count.is_some()).then_some(FocusMark { range, count })
 }
 
+/// Whether the front app's focused element takes text. `Some(false)` only when the app names a
+/// focused element and it is no text control: no selection, no character count, and a role that
+/// is not a text role. `None` when that cannot be told (no focused element, no role).
+///
+/// Pasted text needs this: Cmd+V is a command wherever no text field has the focus, and in
+/// Finder's file list it saved the text as a clipping file in the open folder.
+pub(crate) fn focus_takes_text() -> Option<bool> {
+    let pid = focused_app_pid()?;
+    // SAFETY: returns a +1 AXUIElement (or null), taken over by `from_raw`.
+    let app = NonNull::new(unsafe { AXUIElementCreateApplication(pid) })
+        .map(|v| unsafe { CFRetained::from_raw(v) })?;
+    // SAFETY: `app` is a live AXUIElement.
+    unsafe { AXUIElementSetMessagingTimeout(&app, FOCUS_MARK_TIMEOUT_SECONDS) };
+    let field = ax_attribute(&app, "AXFocusedUIElement")?;
+    // SAFETY: `field` is a live AXUIElement.
+    unsafe { AXUIElementSetMessagingTimeout(&field, FOCUS_MARK_TIMEOUT_SECONDS) };
+    if ax_attribute(&field, "AXSelectedTextRange").is_some()
+        || ax_attribute(&field, "AXNumberOfCharacters").is_some()
+    {
+        return Some(true);
+    }
+    let role = ax_string(&field, "AXRole")?;
+    Some(matches!(
+        role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea"
+    ))
+}
+
 /// `CFRange`, as accessibility stores a selection.
 #[repr(C)]
 #[derive(Default)]
