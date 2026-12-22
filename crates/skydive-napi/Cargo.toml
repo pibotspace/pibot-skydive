@@ -1,0 +1,18 @@
+[package]
+name = "skydive-napi"
+description = "napi-rs bindings of PiBot Skydive for the Electron UtilityProcess"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skydive-core.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

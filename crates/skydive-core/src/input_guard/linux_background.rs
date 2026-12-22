@@ -1,0 +1,1131 @@
+//! Background input (Linux, X11 + AT-SPI): acting on one window of an app the person is not
+//! using, without activating it or moving the pointer, and borrowing the foreground for one
+//! step as a last resort. The macOS counterpart is `macos/background.rs` and `macos/borrow.rs`;
+//! the rules are the same, the means are AT-SPI:
+//!
+//! - A left click becomes the nearest control's action (press, click, activate, jump, check,
+//!   toggle, select, open); on a text field it grabs the focus inside the window and remembers
+//!   the field for the keys that follow.
+//! - A right click becomes a menu action where the element has one (a browser page has none:
+//!   refused, for a borrow).
+//! - A drag on a slider sets its Value to the point.
+//! - A scroll makes an item that many wheel lines past the edge of the nearest container
+//!   visible (Component.ScrollTo).
+//! - Typed text goes into the remembered field through EditableText at its selection or caret,
+//!   and is read back; Backspace and Delete delete through it. A field that keeps its text
+//!   (a background Firefox page answers the edit with success and changes nothing) gets the
+//!   whole new text once; if it still has its old text the step needs the foreground.
+//! - A browser's other tabs keep their documents in the tree under the same area: documents
+//!   that are not showing are skipped when looking for what is at a point.
+//!
+//! Hovers, double clicks, free drags and shortcuts fail with [`Error::NeedsForeground`] before
+//! anything is sent; so does anything the toolkit does not expose. A password field (role
+//! `PASSWORD_TEXT`) is refused, never pressed, focused or typed into. The target pid must be
+//! granted on every action, and every step checks the background fuse.
+//!
+//! Positions: AT-SPI is asked in coordinates relative to the window (GTK 4 does not know where
+//! its windows are on an X11 screen), and the X client window's place on the root turns them
+//! into root coordinates.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window,
+};
+use x11rb::rust_connection::RustConnection;
+use zbus::zvariant::{OwnedValue, Value};
+
+use super::atspi::{has_state, Atspi, Element, ROLE_PASSWORD_TEXT};
+use super::{intern, LinuxInjector, ProbeConn};
+use crate::input_guard::background_logic::{edit_range, scroll_mark, slider_value, Rect, LINE};
+use crate::input_guard::{
+    Action, Fuse, FuseState, Injector, Modifiers, MouseButton, Point, PolicyHandle, TripReason,
+};
+use crate::{Error, Result};
+
+const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const COMPONENT: &str = "org.a11y.atspi.Component";
+const ACTION: &str = "org.a11y.atspi.Action";
+const VALUE: &str = "org.a11y.atspi.Value";
+const TEXT: &str = "org.a11y.atspi.Text";
+const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+const COORD_WINDOW: u32 = 1;
+/// `ATSPI_SCROLL_ANYWHERE`: the least scrolling that shows the element.
+const SCROLL_ANYWHERE: u32 = 6;
+
+const ROLE_DIALOG: u32 = 16;
+const ROLE_FRAME: u32 = 23;
+const ROLE_SLIDER: u32 = 51;
+const ROLE_TEXT: u32 = 61;
+const ROLE_WINDOW: u32 = 69;
+const ROLE_ENTRY: u32 = 79;
+const ROLE_DOCUMENT_FRAME: u32 = 82;
+const ROLE_DOCUMENT_TEXT: u32 = 94;
+const ROLE_DOCUMENT_WEB: u32 = 95;
+const ROLE_INTERNAL_FRAME: u32 = 28;
+const ROLE_APPLICATION: u32 = 75;
+const STATE_EDITABLE: u32 = 7;
+const STATE_MULTI_LINE: u32 = 17;
+const STATE_SHOWING: u32 = 25;
+
+/// Action names that are a click on the element, most specific first.
+const CLICK_ACTIONS: [&str; 9] = [
+    "press", "click", "activate", "jump", "check", "uncheck", "toggle", "select", "open",
+];
+/// Action names that open the element's menu.
+const MENU_ACTIONS: [&str; 3] = ["showmenu", "menu", "popup"];
+
+/// Bounds of one hit-test or scroll search through a window's tree.
+const WALK_NODES: usize = 4000;
+const WALK_BUDGET: Duration = Duration::from_millis(800);
+/// How far up from the hit element a control, menu or text field is looked for.
+const ANCESTORS: usize = 6;
+/// How often, and how far apart, a press asks again for actions an element listed none of.
+const ACTIONS_RETRIES: usize = 3;
+const ACTIONS_SETTLE: Duration = Duration::from_millis(100);
+/// How long an effect may take to show.
+const VERIFY_WITHIN: Duration = Duration::from_millis(500);
+const VERIFY_POLL: Duration = Duration::from_millis(15);
+
+fn atspi_err(what: &str, e: zbus::Error) -> Error {
+    Error::InjectionFailed(format!("{what}: {e}"))
+}
+
+fn is_null(e: &Element) -> bool {
+    e.0.is_empty() || e.1.as_str().ends_with("/null")
+}
+
+/// The X client window's top-left corner on the root window.
+fn window_origin(conn: &RustConnection, root: Window, window: Window) -> Option<(f64, f64)> {
+    let at = conn
+        .translate_coordinates(window, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some((f64::from(at.dst_x), f64::from(at.dst_y)))
+}
+
+fn window_rect(conn: &RustConnection, root: Window, window: Window) -> Option<Rect> {
+    let geo = conn.get_geometry(window).ok()?.reply().ok()?;
+    let (x, y) = window_origin(conn, root, window)?;
+    Some(Rect {
+        x,
+        y,
+        width: f64::from(geo.width),
+        height: f64::from(geo.height),
+    })
+}
+
+fn window_title(x: &ProbeConn, window: Window) -> String {
+    let utf8 = intern(&x.conn, "UTF8_STRING").ok();
+    let net_name = intern(&x.conn, "_NET_WM_NAME").ok();
+    if let (Some(utf8), Some(name)) = (utf8, net_name) {
+        if let Some(r) = x
+            .conn
+            .get_property(false, window, name, utf8, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            if !r.value.is_empty() {
+                return String::from_utf8_lossy(&r.value).into_owned();
+            }
+        }
+    }
+    x.conn
+        .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+        .unwrap_or_default()
+}
+
+/// AT-SPI on one app, for one window.
+struct Tree {
+    bus: Atspi,
+}
+
+impl Tree {
+    fn connect() -> Result<Self> {
+        let bus = Atspi::connect()
+            .map_err(|e| Error::NeedsForeground(format!("no accessibility bus: {e}")))?;
+        Ok(Self { bus })
+    }
+
+    fn get(&self, e: &Element, iface: &str, prop: &str) -> Option<OwnedValue> {
+        self.bus.call(e, PROPERTIES, "Get", &(iface, prop)).ok()
+    }
+
+    fn name(&self, e: &Element) -> String {
+        self.get(e, ACCESSIBLE, "Name")
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn role(&self, e: &Element) -> u32 {
+        self.bus.role(e).unwrap_or(0)
+    }
+
+    fn states(&self, e: &Element) -> Vec<u32> {
+        self.bus.state(e).unwrap_or_default()
+    }
+
+    /// Whether `e` is the document of a page that is not shown: a browser's other tabs keep
+    /// their documents in the tree, under the same window area (Firefox's hit test at a point
+    /// went into a hidden "New Tab" page, measured). Only documents: elements scrolled out of
+    /// a list are not showing either, and a scroll looks for exactly those.
+    fn hidden_document(&self, e: &Element) -> bool {
+        matches!(self.role(e), ROLE_DOCUMENT_FRAME | ROLE_DOCUMENT_WEB)
+            && !has_state(&self.states(e), STATE_SHOWING)
+    }
+
+    fn interfaces(&self, e: &Element) -> Vec<String> {
+        self.bus
+            .call(e, ACCESSIBLE, "GetInterfaces", &())
+            .unwrap_or_default()
+    }
+
+    fn children(&self, e: &Element) -> Vec<Element> {
+        self.bus.children(e).unwrap_or_default()
+    }
+
+    /// Extents relative to the window, as (x, y, width, height).
+    fn extents(&self, e: &Element) -> Option<Rect> {
+        let (x, y, w, h): (i32, i32, i32, i32) = self
+            .bus
+            .call(e, COMPONENT, "GetExtents", &(COORD_WINDOW,))
+            .ok()?;
+        (w > 0 && h > 0).then(|| Rect {
+            x: f64::from(x),
+            y: f64::from(y),
+            width: f64::from(w),
+            height: f64::from(h),
+        })
+    }
+
+    /// The element and up to `depth` of its ancestors, the element first.
+    fn lineage(&self, e: &Element, depth: usize) -> Vec<Element> {
+        let mut out = vec![e.clone()];
+        while out.len() <= depth {
+            match self.bus.parent(out.last().expect("not empty")) {
+                Ok(Some(p)) => out.push(p),
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn near_password(&self, e: &Element) -> bool {
+        self.lineage(e, 3)
+            .iter()
+            .any(|x| self.role(x) == ROLE_PASSWORD_TEXT)
+    }
+
+    /// The accessible window of app `pid` that shows X window `window`: the frame whose name is
+    /// the window's title, or the only frame.
+    fn frame_of(&self, pid: i32, title: &str) -> Option<Element> {
+        let app = self.bus.app_of(pid).ok()??;
+        let frames: Vec<Element> = self
+            .children(&app)
+            .into_iter()
+            .filter(|f| matches!(self.role(f), ROLE_FRAME | ROLE_WINDOW | ROLE_DIALOG))
+            .collect();
+        frames
+            .iter()
+            .find(|f| !title.is_empty() && self.name(f) == title)
+            .cloned()
+            .or_else(|| (frames.len() == 1).then(|| frames[0].clone()))
+    }
+
+    /// The deepest element under `frame` at `at` (window coordinates): the toolkit's own hit
+    /// test level by level, or with none, a walk of the extents.
+    fn element_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
+        let (x, y) = (at.0.round() as i32, at.1.round() as i32);
+        let mut current = frame.clone();
+        let mut asked = false;
+        for _ in 0..64 {
+            let next: zbus::Result<Element> = self.bus.call(
+                &current,
+                COMPONENT,
+                "GetAccessibleAtPoint",
+                &(x, y, COORD_WINDOW),
+            );
+            match next {
+                Ok(n) if !is_null(&n) && n != current => {
+                    if self.hidden_document(&n) {
+                        // Into a hidden tab's page: on from the page that is shown there.
+                        match self.shown_document_at(frame, at) {
+                            Some(d) if d != current => {
+                                asked = true;
+                                current = d;
+                                continue;
+                            }
+                            _ => {
+                                asked = false;
+                                break;
+                            }
+                        }
+                    }
+                    asked = true;
+                    current = n;
+                }
+                _ => break,
+            }
+        }
+        if asked {
+            return Some(current);
+        }
+        let started = Instant::now();
+        let mut best: Option<(usize, Element)> = None;
+        let mut stack = vec![(0usize, frame.clone())];
+        let mut visited = 0;
+        while let Some((depth, e)) = stack.pop() {
+            visited += 1;
+            if visited > WALK_NODES || started.elapsed() > WALK_BUDGET {
+                break;
+            }
+            if self.hidden_document(&e) {
+                continue;
+            }
+            match self.extents(&e) {
+                Some(r) if !r.contains(at.0, at.1) => continue,
+                Some(_) if best.as_ref().is_none_or(|(d, _)| depth >= *d) => {
+                    best = Some((depth, e.clone()));
+                }
+                _ => {}
+            }
+            for c in self.children(&e) {
+                stack.push((depth + 1, c));
+            }
+        }
+        best.map(|(_, e)| e)
+    }
+
+    /// The shown document under `frame` whose extents hold `at`, breadth first; documents are
+    /// not looked into, hidden ones are skipped.
+    fn shown_document_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
+        let started = Instant::now();
+        let mut queue = std::collections::VecDeque::from([frame.clone()]);
+        let mut visited = 0;
+        while let Some(e) = queue.pop_front() {
+            visited += 1;
+            if visited > WALK_NODES || started.elapsed() > WALK_BUDGET {
+                break;
+            }
+            if is_document(self.role(&e)) {
+                let holds = self.extents(&e).is_some_and(|r| r.contains(at.0, at.1));
+                if !self.hidden_document(&e) && holds {
+                    return Some(e);
+                }
+                continue;
+            }
+            queue.extend(self.children(&e));
+        }
+        None
+    }
+
+    /// The lineage of `e` that a press or a menu may act on: up to [`ANCESTORS`] levels, and
+    /// never a page's document, a window or the app (a frame's "activate" raises the window:
+    /// a press that found no control below once brought Firefox to the front, measured).
+    fn controls(&self, e: &Element) -> Vec<Element> {
+        self.lineage(e, ANCESTORS)
+            .into_iter()
+            .take_while(|c| {
+                let role = self.role(c);
+                !is_document(role)
+                    && !matches!(
+                        role,
+                        ROLE_FRAME
+                            | ROLE_WINDOW
+                            | ROLE_DIALOG
+                            | ROLE_INTERNAL_FRAME
+                            | ROLE_APPLICATION
+                    )
+            })
+            .collect()
+    }
+
+    /// Every descendant of `root` with extents, in tree order within the walk bounds, with
+    /// whether it is a leaf.
+    fn framed_descendants(&self, root: &Element) -> Vec<(Element, Rect, bool)> {
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let mut stack: Vec<Element> = self.children(root).into_iter().rev().collect();
+        while let Some(e) = stack.pop() {
+            if out.len() > WALK_NODES || started.elapsed() > WALK_BUDGET {
+                break;
+            }
+            if self.hidden_document(&e) {
+                continue;
+            }
+            let kids = self.children(&e);
+            if let Some(r) = self.extents(&e) {
+                out.push((e, r, kids.is_empty()));
+            }
+            stack.extend(kids.into_iter().rev());
+        }
+        out
+    }
+
+    /// The index of the first action of `e` named one of `names` (in the order of `names`).
+    /// By the actions' own names (GetName): the list GetActions gives has the localized names,
+    /// which Firefox leaves empty (measured).
+    fn action(&self, e: &Element, names: &[&str]) -> Option<i32> {
+        let listed: Vec<(String, String, String)> =
+            self.bus.call(e, ACTION, "GetActions", &()).ok()?;
+        let own: Vec<String> = (0..listed.len() as i32)
+            .map(|i| {
+                self.bus
+                    .call(e, ACTION, "GetName", &(i,))
+                    .unwrap_or_default()
+            })
+            .collect();
+        names.iter().find_map(|want| {
+            own.iter()
+                .zip(&listed)
+                .position(|(name, (localized, _, _))| {
+                    name.eq_ignore_ascii_case(want) || localized.eq_ignore_ascii_case(want)
+                })
+                .map(|i| i as i32)
+        })
+    }
+
+    fn do_action(&self, e: &Element, index: i32) -> Result<()> {
+        let done: bool = self
+            .bus
+            .call(e, ACTION, "DoAction", &(index,))
+            .map_err(|err| atspi_err("DoAction", err))?;
+        if done {
+            Ok(())
+        } else {
+            Err(Error::InjectionFailed("the action was refused".to_string()))
+        }
+    }
+
+    fn is_text_field(&self, e: &Element) -> bool {
+        let role = self.role(e);
+        if role == ROLE_ENTRY {
+            return true;
+        }
+        // A text element counts only when editable: Firefox gives a button's label that role,
+        // and a press on the button then focused it instead (measured).
+        let editable = has_state(&self.states(e), STATE_EDITABLE);
+        editable
+            && (role == ROLE_TEXT
+                || (!matches!(role, ROLE_DOCUMENT_WEB | ROLE_DOCUMENT_FRAME)
+                    && self.interfaces(e).iter().any(|i| i == EDITABLE_TEXT)))
+    }
+
+    fn text(&self, e: &Element) -> Option<String> {
+        self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok()
+    }
+
+    /// The selection, or with none the caret, in characters as (start, length).
+    fn selection(&self, e: &Element, length: usize) -> (usize, usize) {
+        let n: i32 = self.bus.call(e, TEXT, "GetNSelections", &()).unwrap_or(0);
+        if n > 0 {
+            if let Ok((a, b)) = self
+                .bus
+                .call::<_, (i32, i32)>(e, TEXT, "GetSelection", &(0i32,))
+            {
+                let (a, b) = (a.min(b).max(0) as usize, a.max(b).max(0) as usize);
+                if b > a {
+                    return (a, b - a);
+                }
+            }
+        }
+        let caret = self
+            .get(e, TEXT, "CaretOffset")
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|c| *c >= 0)
+            .map_or(length, |c| c as usize);
+        (caret.min(length), 0)
+    }
+}
+
+/// One window of a background app, as [`background_windows`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub frame: Option<Rect>,
+    /// Where the window's document (a browser's page) starts on the root window, when it has
+    /// one.
+    pub content: Option<Rect>,
+}
+
+/// Every top-level window of app `pid`, topmost first.
+pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
+    let Ok(x) = ProbeConn::open() else {
+        return Vec::new();
+    };
+    let tree = Tree::connect().ok();
+    x.stack()
+        .into_iter()
+        .filter(|w| x.pid(*w) == Some(pid))
+        .map(|w| {
+            let title = window_title(&x, w);
+            let frame = window_rect(&x.conn, x.root, w);
+            let content = tree.as_ref().and_then(|t| {
+                let f = t.frame_of(pid, &title)?;
+                let (ox, oy) = window_origin(&x.conn, x.root, w)?;
+                document_of(t, &f).map(|r| Rect {
+                    x: r.x + ox,
+                    y: r.y + oy,
+                    ..r
+                })
+            });
+            WindowInfo {
+                id: w,
+                title,
+                frame,
+                content,
+            }
+        })
+        .collect()
+}
+
+/// The extents of the first document under `frame`, breadth first.
+fn is_document(role: u32) -> bool {
+    matches!(
+        role,
+        ROLE_DOCUMENT_WEB | ROLE_DOCUMENT_FRAME | ROLE_DOCUMENT_TEXT
+    )
+}
+
+fn document_of(t: &Tree, frame: &Element) -> Option<Rect> {
+    let started = Instant::now();
+    let mut queue = std::collections::VecDeque::from([frame.clone()]);
+    let mut visited = 0;
+    while let Some(e) = queue.pop_front() {
+        visited += 1;
+        if visited > WALK_NODES || started.elapsed() > WALK_BUDGET {
+            break;
+        }
+        if is_document(t.role(&e)) {
+            if t.hidden_document(&e) {
+                continue;
+            }
+            if let Some(r) = t.extents(&e) {
+                return Some(r);
+            }
+        }
+        queue.extend(t.children(&e));
+    }
+    None
+}
+
+/// The field the last background click focused, per window (pid, window id, element): each
+/// batch has its own injector, and a window that is not active reports no focused element, so
+/// the next batch types into the field the last one focused. The element is an AT-SPI address
+/// (bus name and path), which stays valid while the field exists; `field` checks it again.
+static LAST_FOCUS: std::sync::Mutex<Option<(i32, Window, Element)>> = std::sync::Mutex::new(None);
+
+/// Background injector for one window of one app; see the module doc.
+pub struct BackgroundInjector {
+    pid: i32,
+    window: Window,
+    fuse: Fuse,
+    policy: PolicyHandle,
+    tree: Option<Tree>,
+    x: Option<ProbeConn>,
+    frame: Option<Element>,
+    /// The field the last click focused.
+    focus: Option<Element>,
+}
+
+impl std::fmt::Debug for BackgroundInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundInjector")
+            .field("pid", &self.pid)
+            .field("window", &self.window)
+            .finish()
+    }
+}
+
+impl BackgroundInjector {
+    /// An injector for X window `window_id` of app `pid`, stopped by `fuse`, allowed by `policy`.
+    pub fn new(pid: i32, window_id: u32, fuse: Fuse, policy: PolicyHandle) -> Self {
+        Self {
+            pid,
+            window: window_id,
+            fuse,
+            policy,
+            tree: None,
+            x: None,
+            frame: None,
+            focus: None,
+        }
+    }
+
+    fn tripped(&self) -> bool {
+        !self.fuse.is_armed()
+    }
+
+    /// The tree, the window's accessible frame, and where the window is on the root.
+    fn reach(&mut self) -> Result<(&Tree, Element, (f64, f64))> {
+        if self.x.is_none() {
+            self.x = Some(ProbeConn::open().map_err(Error::InjectionFailed)?);
+        }
+        if self.tree.is_none() {
+            self.tree = Some(Tree::connect()?);
+        }
+        let x = self.x.as_ref().expect("opened above");
+        if x.pid(self.window) != Some(self.pid) {
+            return Err(Error::InjectionFailed(format!(
+                "window {} of pid {} not found",
+                self.window, self.pid
+            )));
+        }
+        let origin = window_origin(&x.conn, x.root, self.window).ok_or_else(|| {
+            Error::InjectionFailed(format!("window {} has no position", self.window))
+        })?;
+        let tree = self.tree.as_ref().expect("connected above");
+        if self.frame.is_none() {
+            let title = window_title(x, self.window);
+            self.frame = Some(tree.frame_of(self.pid, &title).ok_or_else(|| {
+                Error::NeedsForeground(format!(
+                    "window {} is not reachable through accessibility",
+                    self.window
+                ))
+            })?);
+        }
+        Ok((tree, self.frame.clone().expect("found above"), origin))
+    }
+
+    fn hit(&mut self, at: Point) -> Result<(Element, (f64, f64))> {
+        let (tree, frame, origin) = self.reach()?;
+        let local = (at.x - origin.0, at.y - origin.1);
+        let e = tree
+            .element_at(&frame, local)
+            .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
+        if tree.near_password(&e) {
+            return Err(Error::PolicyDenied("password field".to_string()));
+        }
+        Ok((e, origin))
+    }
+
+    fn tree(&self) -> &Tree {
+        self.tree.as_ref().expect("reached before")
+    }
+
+    fn click(&mut self, at: Point) -> Result<()> {
+        let (e, _) = self.hit(at)?;
+        let t = self.tree();
+        let line = t.lineage(&e, ANCESTORS);
+        if let Some(field) = line.iter().find(|x| t.is_text_field(x)) {
+            // The focus inside the window; whether the toolkit says it took it changes nothing,
+            // the keys that follow go to this field either way.
+            let _: zbus::Result<bool> = t.bus.call(field, COMPONENT, "GrabFocus", &());
+            self.focus = Some(field.clone());
+            *LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((self.pid, self.window, field.clone()));
+            return Ok(());
+        }
+        let controls = t.controls(&e);
+        for attempt in 0..=ACTIONS_RETRIES {
+            for c in &controls {
+                if let Some(i) = t.action(c, &CLICK_ACTIONS) {
+                    return t.do_action(c, i);
+                }
+            }
+            if attempt == ACTIONS_RETRIES || self.tripped() {
+                break;
+            }
+            // Firefox fills in an element's actions lazily: a button listed none on the first
+            // ask and "press" on the next (measured).
+            thread::sleep(ACTIONS_SETTLE);
+        }
+        Err(Error::NeedsForeground(
+            "no control to press there".to_string(),
+        ))
+    }
+
+    fn menu(&mut self, at: Point) -> Result<()> {
+        let (e, _) = self.hit(at)?;
+        let t = self.tree();
+        for c in t.controls(&e) {
+            if let Some(i) = t.action(&c, &MENU_ACTIONS) {
+                return t.do_action(&c, i);
+            }
+        }
+        Err(Error::NeedsForeground("no menu there".to_string()))
+    }
+
+    fn drag(&mut self, from: Point, to: Point) -> Result<()> {
+        let (e, origin) = self.hit(from)?;
+        let t = self.tree();
+        let slider = t
+            .lineage(&e, 2)
+            .into_iter()
+            .find(|x| t.role(x) == ROLE_SLIDER || t.interfaces(x).iter().any(|i| i == VALUE))
+            .ok_or_else(|| {
+                Error::NeedsForeground("only sliders can be dragged in the background".to_string())
+            })?;
+        let number = |prop: &str| {
+            t.get(&slider, VALUE, prop)
+                .and_then(|v| f64::try_from(v).ok())
+        };
+        let (Some(f), Some(min), Some(max)) = (
+            t.extents(&slider),
+            number("MinimumValue"),
+            number("MaximumValue"),
+        ) else {
+            return Err(Error::NeedsForeground(
+                "the slider has no extents or range".to_string(),
+            ));
+        };
+        let target = slider_value(f, to.x - origin.0, to.y - origin.1, min, max);
+        if self.tripped() {
+            return Ok(());
+        }
+        t.bus
+            .call::<_, ()>(
+                &slider,
+                PROPERTIES,
+                "Set",
+                &(VALUE, "CurrentValue", Value::from(target)),
+            )
+            .map_err(|err| atspi_err("setting the slider", err))?;
+        let step = number("MinimumIncrement").unwrap_or(0.0).abs().max(1.0);
+        let started = Instant::now();
+        loop {
+            let value = number("CurrentValue").unwrap_or(f64::NAN);
+            if (value - target).abs() <= step {
+                return Ok(());
+            }
+            if started.elapsed() > VERIFY_WITHIN {
+                return Err(Error::InjectionFailed(format!(
+                    "the slider stopped at {value}, wanted {target:.1}"
+                )));
+            }
+            thread::sleep(VERIFY_POLL);
+        }
+    }
+
+    fn scroll(&mut self, at: Point, dx: i32, dy: i32) -> Result<()> {
+        let (e, _) = self.hit(at)?;
+        let tripped = self.tripped();
+        let t = self.tree();
+        let line = t.lineage(&e, 15);
+        for (vertical, lines) in [(true, dy), (false, dx)] {
+            if lines == 0 || tripped {
+                continue;
+            }
+            let mut moved = false;
+            for container in &line {
+                let Some(cr) = t.extents(container) else {
+                    continue;
+                };
+                let items = t.framed_descendants(container);
+                let frames: Vec<(Rect, bool)> = items.iter().map(|(_, r, l)| (*r, *l)).collect();
+                let Some(i) = scroll_mark(cr, &frames, vertical, lines, LINE) else {
+                    continue;
+                };
+                let (mark, before, _) = &items[i];
+                let done: bool = t
+                    .bus
+                    .call(mark, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,))
+                    .unwrap_or(false);
+                if !done {
+                    continue;
+                }
+                let started = Instant::now();
+                while started.elapsed() < VERIFY_WITHIN && !moved {
+                    moved = t.extents(mark).is_some_and(|r| r != *before);
+                    thread::sleep(VERIFY_POLL);
+                }
+                if moved {
+                    break;
+                }
+            }
+            if !moved {
+                let way = match (vertical, lines > 0) {
+                    (true, true) => "down",
+                    (true, false) => "up",
+                    (false, true) => "right",
+                    (false, false) => "left",
+                };
+                return Err(Error::NeedsForeground(format!(
+                    "nothing to scroll {way} there"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The remembered field, which must still be a non-password element of the target window.
+    fn field(&mut self) -> Result<Element> {
+        let remembered = || {
+            LAST_FOCUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|(pid, window, _)| *pid == self.pid && *window == self.window)
+                .map(|(_, _, e)| e)
+        };
+        let field =
+            self.focus.clone().or_else(remembered).ok_or_else(|| {
+                Error::NeedsForeground("nothing has the keyboard focus".to_string())
+            })?;
+        let (tree, frame, _) = self.reach()?;
+        if !tree.lineage(&field, 64).contains(&frame) {
+            return Err(Error::NeedsForeground(
+                "the keyboard focus is not in the target window".to_string(),
+            ));
+        }
+        if tree.near_password(&field) {
+            return Err(Error::PolicyDenied("password field".to_string()));
+        }
+        if !tree.interfaces(&field).iter().any(|i| i == EDITABLE_TEXT) {
+            return Err(Error::NeedsForeground(
+                "the field takes no text this way".to_string(),
+            ));
+        }
+        Ok(field)
+    }
+
+    /// Replaces the field's selection (with none: `back` characters before the caret and
+    /// `forward` after it) with `insert`, and reads the field back.
+    fn edit(&mut self, insert: &str, back: usize, forward: usize) -> Result<()> {
+        let field = self.field()?;
+        if self.tripped() {
+            return Ok(());
+        }
+        let t = self.tree();
+        let value = t
+            .text(&field)
+            .ok_or_else(|| Error::NeedsForeground("the field has no text".to_string()))?;
+        let chars: Vec<char> = value.chars().collect();
+        let length = chars.len();
+        let (start, n) = edit_range(t.selection(&field, length), length, back, forward);
+        if n > 0 {
+            let done: bool = t
+                .bus
+                .call(
+                    &field,
+                    EDITABLE_TEXT,
+                    "DeleteText",
+                    &(start as i32, (start + n) as i32),
+                )
+                .map_err(|e| atspi_err("DeleteText", e))?;
+            if !done {
+                return Err(Error::InjectionFailed(
+                    "the field refused the deletion".to_string(),
+                ));
+            }
+        }
+        if !insert.is_empty() {
+            // ATK takes the length in bytes.
+            let done: bool = t
+                .bus
+                .call(
+                    &field,
+                    EDITABLE_TEXT,
+                    "InsertText",
+                    &(start as i32, insert, insert.len() as i32),
+                )
+                .map_err(|e| atspi_err("InsertText", e))?;
+            if !done {
+                return Err(Error::InjectionFailed(
+                    "the field refused the text".to_string(),
+                ));
+            }
+        }
+        let mut want: String = chars[..start].iter().collect();
+        want.push_str(insert);
+        want.extend(&chars[start + n..]);
+        let reads = |t: &Tree| -> Option<String> {
+            let started = Instant::now();
+            loop {
+                let now = t.text(&field);
+                if now.as_deref() == Some(want.as_str()) || started.elapsed() > VERIFY_WITHIN {
+                    return now;
+                }
+                thread::sleep(VERIFY_POLL);
+            }
+        };
+        let mut now = reads(t);
+        if now.as_deref() == Some(value.as_str()) && !self.tripped() {
+            // The edit changed nothing: a background Firefox page answers InsertText with
+            // success and keeps its text (measured). The whole new text, once.
+            let _: zbus::Result<bool> =
+                t.bus
+                    .call(&field, EDITABLE_TEXT, "SetTextContents", &(want.as_str(),));
+            now = reads(t);
+        }
+        match now {
+            Some(got) if got == want => Ok(()),
+            // Still the text it had: nothing happened, so a borrowed step can do it.
+            Some(got) if got == value => Err(Error::NeedsForeground(
+                "the field takes no text while its window is in the background".to_string(),
+            )),
+            _ => Err(Error::InjectionFailed(
+                "the field did not take the text".to_string(),
+            )),
+        }
+    }
+
+    fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
+        if modifiers != Modifiers::default() {
+            return Err(Error::NeedsForeground(
+                "shortcuts do nothing in an app that is not in front".to_string(),
+            ));
+        }
+        match key {
+            "Backspace" => self.edit("", 1, 0),
+            "Delete" => self.edit("", 0, 1),
+            "Enter" | "Return" => {
+                let field = self.field()?;
+                let t = self.tree();
+                if has_state(&t.states(&field), STATE_MULTI_LINE) {
+                    self.edit("\n", 0, 0)
+                } else if let Some(i) = t.action(&field, &["activate"]) {
+                    t.do_action(&field, i)
+                } else {
+                    Err(Error::NeedsForeground(
+                        "Return in this field needs the foreground".to_string(),
+                    ))
+                }
+            }
+            _ => Err(Error::NeedsForeground(format!(
+                "the key {key} needs the foreground"
+            ))),
+        }
+    }
+}
+
+impl Injector for BackgroundInjector {
+    fn inject(&mut self, action: &Action) -> Result<()> {
+        if !self.policy.snapshot().allows(self.pid) {
+            return Err(Error::PolicyDenied(format!("pid {} not granted", self.pid)));
+        }
+        if self.tripped() {
+            return Ok(());
+        }
+        match action {
+            Action::MoveTo(_) => Err(Error::NeedsForeground(
+                "hovering needs the pointer".to_string(),
+            )),
+            Action::Click {
+                at,
+                button: MouseButton::Left,
+                count: 1,
+            } => self.click(*at),
+            Action::Click {
+                at,
+                button: MouseButton::Right,
+                count: 1,
+            } => self.menu(*at),
+            Action::Click { button, count, .. } => Err(Error::NeedsForeground(format!(
+                "a {button:?} click x{count} needs the foreground"
+            ))),
+            Action::Drag {
+                from,
+                to,
+                button: MouseButton::Left,
+            } => self.drag(*from, *to),
+            Action::Drag { .. } => Err(Error::NeedsForeground(
+                "this drag needs the foreground".to_string(),
+            )),
+            Action::Scroll { at, dx, dy } => self.scroll(*at, *dx, *dy),
+            Action::Key { key, modifiers } => self.key(key, *modifiers),
+            Action::TypeText(t) => self.edit(t, 0, 0),
+            Action::Wait(_) => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Borrowing the foreground
+// ---------------------------------------------------------------------------------------------
+
+/// What one borrow cost; the same fields as the macOS report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowReport {
+    pub front: Option<i32>,
+    /// Always false: X11 desktops are not switched.
+    pub other_space: bool,
+    pub activate_ms: u64,
+    pub step_ms: u64,
+    pub restore_ms: u64,
+    pub restored: bool,
+    /// How the window came forward: `_NET_ACTIVE_WINDOW`, as a pager asks.
+    pub how: &'static str,
+}
+
+const SWITCH_WITHIN: Duration = Duration::from_millis(1500);
+const SWITCH_POLL: Duration = Duration::from_millis(10);
+const SETTLE: Duration = Duration::from_millis(60);
+/// `_NET_ACTIVE_WINDOW` source indication of a pager: window managers apply no focus-stealing
+/// prevention to it.
+const SOURCE_PAGER: u32 = 2;
+
+fn ms(d: Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// Asks the window manager to activate `window` (raise and focus it).
+fn activate(x: &ProbeConn, window: Window, current: Window) -> Result<()> {
+    let event = ClientMessageEvent::new(
+        32,
+        window,
+        x.atoms.active_window,
+        [SOURCE_PAGER, x11rb::CURRENT_TIME, current, 0, 0],
+    );
+    x.conn
+        .send_event(
+            false,
+            x.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .map_err(|e| Error::InjectionFailed(format!("activating window {window}: {e}")))?;
+    x.conn
+        .flush()
+        .map_err(|e| Error::InjectionFailed(format!("activating window {window}: {e}")))?;
+    Ok(())
+}
+
+fn wait_within(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < within {
+        if done() {
+            return true;
+        }
+        thread::sleep(SWITCH_POLL);
+    }
+    done()
+}
+
+/// Brings X window `window` of app `pid` forward, runs `step`, and gives the foreground and
+/// the pointer back unless the person took over (`fuse` tripped on their input). Refused under
+/// Wayland, where a client cannot activate another's window.
+pub fn borrow_foreground<R>(
+    pid: i32,
+    window: u32,
+    fuse: &Fuse,
+    step: impl FnOnce() -> R,
+) -> Result<(R, BorrowReport)> {
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland")) {
+        return Err(Error::Unsupported("borrowing the foreground under Wayland"));
+    }
+    let started = Instant::now();
+    let x = ProbeConn::open().map_err(Error::InjectionFailed)?;
+    if x.pid(window) != Some(pid) {
+        return Err(Error::InjectionFailed(format!(
+            "window {window} of pid {pid} not found"
+        )));
+    }
+    let front_window = x.active();
+    let front = front_window.and_then(|w| x.pid(w));
+    let home = x
+        .conn
+        .query_pointer(x.root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| Point {
+            x: f64::from(r.root_x),
+            y: f64::from(r.root_y),
+        });
+    let taken = || matches!(fuse.state(), FuseState::Tripped(_));
+    activate(&x, window, front_window.unwrap_or(0))?;
+    let forward = wait_within(SWITCH_WITHIN, || x.active() == Some(window) || taken());
+    if !forward || (!taken() && x.active() != Some(window)) {
+        return Err(Error::InjectionFailed(format!(
+            "window {window} of pid {pid} did not come forward"
+        )));
+    }
+    if !taken() {
+        thread::sleep(SETTLE);
+    }
+    let activate_ms = ms(started.elapsed());
+
+    let stepped = Instant::now();
+    let out = step();
+    let step_ms = ms(stepped.elapsed());
+
+    let restoring = Instant::now();
+    let took_over = matches!(fuse.state(), FuseState::Tripped(TripReason::UserInput));
+    let mut restored = false;
+    if !took_over {
+        let back = match front_window {
+            Some(f) if f != window => {
+                activate(&x, f, window).is_ok()
+                    && wait_within(SWITCH_WITHIN, || x.active() == Some(f))
+            }
+            _ => true,
+        };
+        // An XTEST move registered as ours, so the guard does not take it for the person.
+        let warped = home.is_some_and(|p| {
+            let mut mover = LinuxInjector::new(Fuse::new());
+            mover.move_to(p).is_ok()
+        });
+        restored = back && warped;
+    }
+    Ok((
+        out,
+        BorrowReport {
+            front,
+            other_space: false,
+            activate_ms,
+            step_ms,
+            restore_ms: ms(restoring.elapsed()),
+            restored,
+            how: "_NET_ACTIVE_WINDOW",
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The person's clicks, for the background fuse
+// ---------------------------------------------------------------------------------------------
+
+/// Which window the person last pressed a mouse button in. The listener only counts presses
+/// (raw events carry no position); the window under the pointer is looked up when the count
+/// changes.
+#[derive(Clone)]
+pub struct ClickWatch {
+    clicks: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    seen: std::sync::Arc<std::sync::Mutex<(u32, u32, Option<ProbeConn>)>>,
+}
+
+impl std::fmt::Debug for ClickWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickWatch").finish_non_exhaustive()
+    }
+}
+
+impl ClickWatch {
+    pub(crate) fn new(clicks: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        Self {
+            clicks,
+            seen: std::sync::Arc::new(std::sync::Mutex::new((0, 0, None))),
+        }
+    }
+
+    /// The number of human presses so far and the client window under the pointer at the last
+    /// one; 0 when none.
+    pub fn last(&self) -> (u32, u32) {
+        let count = self.clicks.load(std::sync::atomic::Ordering::Acquire);
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if count == 0 || count == seen.0 {
+            return (count, seen.1);
+        }
+        if seen.2.is_none() {
+            seen.2 = ProbeConn::open().ok();
+        }
+        let window = seen.2.as_ref().and_then(|x| {
+            let p = x.conn.query_pointer(x.root).ok()?.reply().ok()?;
+            x.stack()
+                .into_iter()
+                .find(|w| x.viewable(*w) && !x.hidden(*w) && x.contains(*w, p.root_x, p.root_y))
+        });
+        seen.0 = count;
+        seen.1 = window.unwrap_or(0);
+        (seen.0, seen.1)
+    }
+}

@@ -1,0 +1,1237 @@
+//! Linux (X11) physical-input listener, XTEST injector and safety probe.
+//! Pi Bot only operates the computer in X11 sessions (Cua sees no windows of
+//! ordinary apps under Wayland), so this backend is X11-only, through the pure-Rust `x11rb`.
+//!
+//! X11 events carry no field a tag could live in, so "ours" is decided by origin and timing:
+//! - Every XTEST event this process sends is registered as pending before it goes out. A raw
+//!   event from an XTEST virtual device is ours when it settles a pending entry, or arrives
+//!   within [`OWN_GRACE`] of our last injection (one fake event can produce several raw events,
+//!   e.g. smooth-scroll valuators for a wheel button).
+//! - Everything else is a person: physical devices, and XTEST input from other programs
+//!   (xdotool, remote-desktop servers) while we are not injecting.
+//!
+//! Coordinates are root-window pixels.
+
+use std::collections::{HashSet, VecDeque};
+use std::os::fd::AsRawFd;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, Keycode, Keysym, Window};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
+use super::fuse::TripReason;
+use super::{Action, Fuse, Injector, Modifiers, MouseButton, Point, SafetyProbe, INJECT_MAGIC};
+use crate::{Error, Result};
+
+#[path = "linux_background.rs"]
+pub mod background;
+pub use background::{
+    background_windows, borrow_foreground, BackgroundInjector, BorrowReport, ClickWatch, WindowInfo,
+};
+
+/// How long [`InputListener::start`] waits for the listener thread to come up.
+const START_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounds stop latency of the listener thread.
+const POLL_SLICE_MS: i32 = 100;
+/// XTEST raw events this soon after our last injection are ours.
+const OWN_GRACE: Duration = Duration::from_millis(100);
+/// Pending entries older than this are dropped (a fake event that produced no raw event).
+const PENDING_TTL: Duration = Duration::from_millis(500);
+
+/// Our XTEST injections not yet seen by the listener, plus the time of the last one. Process
+/// wide: the injector and the listener are separate objects on separate connections.
+struct Pending {
+    queue: VecDeque<Instant>,
+    last: Option<Instant>,
+}
+
+fn pending() -> &'static Mutex<Pending> {
+    static PENDING: OnceLock<Mutex<Pending>> = OnceLock::new();
+    PENDING.get_or_init(|| {
+        Mutex::new(Pending {
+            queue: VecDeque::new(),
+            last: None,
+        })
+    })
+}
+
+fn mark_injected() {
+    let now = Instant::now();
+    let mut p = pending().lock().unwrap_or_else(|e| e.into_inner());
+    while p.queue.front().is_some_and(|t| now - *t > PENDING_TTL) {
+        p.queue.pop_front();
+    }
+    if p.queue.len() < 4096 {
+        p.queue.push_back(now);
+    }
+    p.last = Some(now);
+}
+
+/// Whether a raw event from an XTEST device is one of ours; settles one pending entry.
+pub(crate) fn settle_xtest_event(now: Instant) -> bool {
+    let mut p = pending().lock().unwrap_or_else(|e| e.into_inner());
+    while p.queue.front().is_some_and(|t| now - *t > PENDING_TTL) {
+        p.queue.pop_front();
+    }
+    if p.queue.pop_front().is_some() {
+        return true;
+    }
+    p.last
+        .is_some_and(|t| now.saturating_duration_since(t) <= OWN_GRACE)
+}
+
+/// No permission gates XInput2 or XTEST on X11; true when an X display is reachable.
+pub fn listen_permission_granted() -> bool {
+    x11rb::connect(None).is_ok()
+}
+
+/// See [`listen_permission_granted`].
+pub fn post_permission_granted() -> bool {
+    listen_permission_granted()
+}
+
+fn x_err(what: &str, e: impl std::fmt::Display) -> String {
+    format!("{what}: {e}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Listener
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Counters {
+    started: Instant,
+    events: AtomicU64,
+    self_injected: AtomicU64,
+    /// XTEST input from other programs; it still counts as human.
+    foreign_injected: AtomicU64,
+    last_human_ms: AtomicU64,
+    /// Human button presses (not the wheel), for [`ClickWatch`].
+    clicks: Arc<AtomicU32>,
+}
+
+/// XInput2 raw-event listener feeding an [`Arbiter`]; stopping it trips the fuse.
+#[derive(Debug)]
+pub struct InputListener {
+    stop: Arc<AtomicBool>,
+    counters: Arc<Counters>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InputListener {
+    pub fn start(arbiter: Arbiter) -> Result<Self> {
+        let counters = Arc::new(Counters {
+            started: Instant::now(),
+            events: AtomicU64::new(0),
+            self_injected: AtomicU64::new(0),
+            foreign_injected: AtomicU64::new(0),
+            last_human_ms: AtomicU64::new(0),
+            clicks: Arc::new(AtomicU32::new(0)),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let thread = thread::Builder::new()
+            .name("skydive-xinput".into())
+            .spawn({
+                let counters = Arc::clone(&counters);
+                let stop = Arc::clone(&stop);
+                move || run_listener(arbiter, counters, stop, ready_tx)
+            })
+            .map_err(|e| Error::ListenerFailed(format!("spawn listener thread: {e}")))?;
+        let mut listener = Self {
+            stop,
+            counters,
+            thread: Some(thread),
+        };
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => Ok(listener),
+            Ok(Err(e)) => {
+                listener.shutdown();
+                Err(e)
+            }
+            Err(_) => {
+                listener.shutdown();
+                Err(Error::ListenerFailed(
+                    "listener thread did not start".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn events_seen(&self) -> u64 {
+        self.counters.events.load(Ordering::Relaxed)
+    }
+
+    /// Which window the person last clicked (see [`ClickWatch`]).
+    pub fn click_watch(&self) -> ClickWatch {
+        ClickWatch::new(Arc::clone(&self.counters.clicks))
+    }
+
+    pub fn self_injected_seen(&self) -> u64 {
+        self.counters.self_injected.load(Ordering::Relaxed)
+    }
+
+    /// XTEST input from other programs; it was treated as human input.
+    pub fn foreign_injected_seen(&self) -> u64 {
+        self.counters.foreign_injected.load(Ordering::Relaxed)
+    }
+
+    pub fn human_idle(&self) -> Option<Duration> {
+        match self.counters.last_human_ms.load(Ordering::Relaxed) {
+            0 => None,
+            stamp => {
+                let at = Duration::from_millis(stamp - 1);
+                Some(self.counters.started.elapsed().saturating_sub(at))
+            }
+        }
+    }
+
+    /// Always 0: XInput2 selections are not disabled behind the client's back.
+    pub fn reenable_count(&self) -> u64 {
+        0
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for InputListener {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Device ids of the XTEST virtual devices ("Virtual core XTEST pointer/keyboard").
+fn xtest_devices(conn: &RustConnection) -> std::result::Result<HashSet<u16>, String> {
+    let reply = conn
+        .xinput_xi_query_device(0u16)
+        .map_err(|e| x_err("XIQueryDevice", e))?
+        .reply()
+        .map_err(|e| x_err("XIQueryDevice", e))?;
+    Ok(reply
+        .infos
+        .iter()
+        .filter(|d| String::from_utf8_lossy(&d.name).contains("XTEST"))
+        .map(|d| d.deviceid)
+        .collect())
+}
+
+fn connect_listener() -> std::result::Result<(RustConnection, HashSet<u16>), String> {
+    let (conn, screen) = x11rb::connect(None).map_err(|e| x_err("connect to X", e))?;
+    let root = conn.setup().roots[screen].root;
+    let version = conn
+        .xinput_xi_query_version(2, 2)
+        .map_err(|e| x_err("XIQueryVersion", e))?
+        .reply()
+        .map_err(|e| x_err("XInput2 unavailable", e))?;
+    if (version.major_version, version.minor_version) < (2, 0) {
+        return Err("XInput 2 required".into());
+    }
+    let xtest = xtest_devices(&conn)?;
+    let mask = xinput::XIEventMask::RAW_MOTION
+        | xinput::XIEventMask::RAW_BUTTON_PRESS
+        | xinput::XIEventMask::RAW_BUTTON_RELEASE
+        | xinput::XIEventMask::RAW_KEY_PRESS
+        | xinput::XIEventMask::RAW_KEY_RELEASE;
+    // All master devices: one raw event per input, with `sourceid` naming the slave device.
+    conn.xinput_xi_select_events(
+        root,
+        &[xinput::EventMask {
+            deviceid: 1,
+            mask: vec![mask],
+        }],
+    )
+    .map_err(|e| x_err("XISelectEvents", e))?
+    .check()
+    .map_err(|e| x_err("XISelectEvents", e))?;
+    Ok((conn, xtest))
+}
+
+fn fp(v: &xinput::Fp3232) -> f64 {
+    f64::from(v.integral) + f64::from(v.frac) / 4_294_967_296.0
+}
+
+/// Pointer delta from the first two valuators present in a raw motion event.
+pub(crate) fn motion_delta(mask: &[u32], values: &[f64]) -> (f64, f64) {
+    let mut it = values.iter();
+    let mut take = |axis: u32| -> f64 {
+        let word = mask.get((axis / 32) as usize).copied().unwrap_or(0);
+        if word & (1 << (axis % 32)) == 0 {
+            return 0.0;
+        }
+        it.next().copied().unwrap_or(0.0)
+    };
+    let dx = take(0);
+    let dy = take(1);
+    (dx, dy)
+}
+
+fn run_listener(
+    mut arbiter: Arbiter,
+    counters: Arc<Counters>,
+    stop: Arc<AtomicBool>,
+    ready: mpsc::SyncSender<Result<()>>,
+) {
+    let fuse = arbiter.fuse().clone();
+    let (conn, xtest) = match connect_listener() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready.send(Err(Error::ListenerFailed(e)));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    let fd = conn.stream().as_raw_fd();
+    while !stop.load(Ordering::Acquire) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        unsafe { libc::poll(&mut pfd, 1, POLL_SLICE_MS) };
+        loop {
+            let event = match conn.poll_for_event() {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(_) => {
+                    // The X server went away: nothing guards injection any more.
+                    fuse.trip(TripReason::HostStop);
+                    return;
+                }
+            };
+            let mut press = false;
+            let (kind, source) = match &event {
+                Event::XinputRawMotion(e) => {
+                    let values: Vec<f64> = e.axisvalues_raw.iter().map(fp).collect();
+                    let (dx, dy) = motion_delta(&e.valuator_mask, &values);
+                    (RawKind::MouseMove { dx, dy }, e.sourceid)
+                }
+                Event::XinputRawButtonPress(e) | Event::XinputRawButtonRelease(e) => {
+                    // Buttons 4-7 are the wheel.
+                    let kind = if (4..=7).contains(&e.detail) {
+                        RawKind::Scroll
+                    } else {
+                        press = matches!(event, Event::XinputRawButtonPress(_));
+                        RawKind::Button
+                    };
+                    (kind, e.sourceid)
+                }
+                Event::XinputRawKeyPress(e) | Event::XinputRawKeyRelease(e) => {
+                    (RawKind::Key, e.sourceid)
+                }
+                _ => continue,
+            };
+            counters.events.fetch_add(1, Ordering::Relaxed);
+            let from_xtest = xtest.contains(&source);
+            let ours = from_xtest && settle_xtest_event(Instant::now());
+            if from_xtest && !ours {
+                counters.foreign_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if press && !ours {
+                counters.clicks.fetch_add(1, Ordering::AcqRel);
+            }
+            let raw = RawEvent {
+                kind,
+                tag: if ours { INJECT_MAGIC } else { 0 },
+                at: counters.started.elapsed(),
+            };
+            match catch_unwind(AssertUnwindSafe(|| arbiter.on_event(&raw))) {
+                Ok(Verdict::SelfInjected) => {
+                    counters.self_injected.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Verdict::Takeover) => {
+                    let ms = u64::try_from(raw.at.as_millis()).unwrap_or(u64::MAX - 1);
+                    counters.last_human_ms.store(ms + 1, Ordering::Relaxed);
+                }
+                Ok(Verdict::BelowJitter) => {}
+                Err(_) => {
+                    fuse.trip(TripReason::HostStop);
+                }
+            }
+        }
+    }
+    // No guard is running any more: never let injection continue unguarded.
+    fuse.trip(TripReason::HostStop);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Injector
+// ---------------------------------------------------------------------------------------------
+
+/// Timing of injected events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pacing {
+    pub between_events: Duration,
+    pub between_clicks: Duration,
+    pub drag_steps: u32,
+    /// Pause with the button still held at a drag's end, before the release (see the macOS
+    /// injector: Chromium left a range thumb short when the release came right behind the
+    /// last move).
+    pub before_release: Duration,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            between_events: Duration::from_millis(4),
+            between_clicks: Duration::from_millis(40),
+            drag_steps: 12,
+            before_release: Duration::from_millis(40),
+        }
+    }
+}
+
+struct Keyboard {
+    min: Keycode,
+    per: usize,
+    /// keysyms[(keycode - min) * per + level]
+    syms: Vec<Keysym>,
+    /// Keycodes without any keysym, borrowed for characters the layout lacks (highest first).
+    spares: Vec<Keycode>,
+}
+
+/// At most this many characters outside the layout are mapped at once.
+const MAX_SPARES: usize = 32;
+/// Time for clients to refresh their keymap after a mapping change (MappingNotify), both before
+/// the keys that use it and before it changes back.
+const MAPPING_SETTLE: Duration = Duration::from_millis(20);
+
+impl Keyboard {
+    fn load(conn: &RustConnection) -> std::result::Result<Self, String> {
+        let setup = conn.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let map = conn
+            .get_keyboard_mapping(min, max - min + 1)
+            .map_err(|e| x_err("GetKeyboardMapping", e))?
+            .reply()
+            .map_err(|e| x_err("GetKeyboardMapping", e))?;
+        let per = usize::from(map.keysyms_per_keycode);
+        let syms = map.keysyms;
+        let spares = (0..=usize::from(max - min))
+            .rev()
+            .filter(|i| syms[i * per..(i + 1) * per].iter().all(|s| *s == 0))
+            .map(|i| min + i as u8)
+            .take(MAX_SPARES)
+            .collect();
+        Ok(Self {
+            min,
+            per,
+            syms,
+            spares,
+        })
+    }
+
+    /// Keycode and whether Shift is needed, for a keysym of the current layout.
+    fn find(&self, sym: Keysym) -> Option<(Keycode, bool)> {
+        let count = self.syms.len() / self.per.max(1);
+        for level in 0..self.per.min(2) {
+            for i in 0..count {
+                if self.syms[i * self.per + level] == sym {
+                    return Some((self.min + i as u8, level == 1));
+                }
+            }
+        }
+        None
+    }
+}
+
+struct Xconn {
+    conn: RustConnection,
+    root: Window,
+    keyboard: Keyboard,
+}
+
+/// Injects actions through XTEST, registering each event as ours before it is sent.
+pub struct LinuxInjector {
+    fuse: Fuse,
+    pacing: Pacing,
+    x: Option<Xconn>,
+}
+
+impl std::fmt::Debug for LinuxInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxInjector")
+            .field("pacing", &self.pacing)
+            .field("connected", &self.x.is_some())
+            .finish()
+    }
+}
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+const BUTTON_PRESS: u8 = 4;
+const BUTTON_RELEASE: u8 = 5;
+const MOTION_NOTIFY: u8 = 6;
+
+const XK_SHIFT_L: Keysym = 0xffe1;
+const XK_CONTROL_L: Keysym = 0xffe3;
+const XK_ALT_L: Keysym = 0xffe9;
+const XK_SUPER_L: Keysym = 0xffeb;
+const XK_RETURN: Keysym = 0xff0d;
+const XK_TAB: Keysym = 0xff09;
+
+impl LinuxInjector {
+    /// The X connection is opened on first use, so construction never fails.
+    pub fn new(fuse: Fuse) -> Self {
+        Self::with_pacing(fuse, Pacing::default())
+    }
+
+    pub fn with_pacing(fuse: Fuse, pacing: Pacing) -> Self {
+        Self {
+            fuse,
+            pacing,
+            x: None,
+        }
+    }
+
+    fn tripped(&self) -> bool {
+        !self.fuse.is_armed()
+    }
+
+    fn x(&mut self) -> Result<&Xconn> {
+        if self.x.is_none() {
+            let (conn, screen) = x11rb::connect(None)
+                .map_err(|e| Error::InjectionFailed(x_err("connect to X", e)))?;
+            let root = conn.setup().roots[screen].root;
+            let keyboard = Keyboard::load(&conn).map_err(Error::InjectionFailed)?;
+            self.x = Some(Xconn {
+                conn,
+                root,
+                keyboard,
+            });
+        }
+        Ok(self.x.as_ref().expect("connected above"))
+    }
+
+    fn fake(&mut self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+        let between = self.pacing.between_events;
+        let xc = self.x()?;
+        mark_injected();
+        xc.conn
+            .xtest_fake_input(kind, detail, 0, xc.root, x, y, 0)
+            .map_err(|e| Error::InjectionFailed(x_err("XTestFakeInput", e)))?;
+        xc.conn
+            .flush()
+            .map_err(|e| Error::InjectionFailed(x_err("flush", e)))?;
+        thread::sleep(between);
+        Ok(())
+    }
+
+    fn move_to(&mut self, at: Point) -> Result<()> {
+        let (x, y) = root_xy(at);
+        self.fake(MOTION_NOTIFY, 0, x, y)
+    }
+
+    fn click(&mut self, at: Point, button: MouseButton, count: u8) -> Result<()> {
+        self.move_to(at)?;
+        let b = button_number(button);
+        let count = count.max(1);
+        for n in 1..=count {
+            if self.tripped() {
+                return Ok(());
+            }
+            self.fake(BUTTON_PRESS, b, 0, 0)?;
+            self.fake(BUTTON_RELEASE, b, 0, 0)?;
+            if n < count {
+                thread::sleep(self.pacing.between_clicks);
+            }
+        }
+        Ok(())
+    }
+
+    fn drag(&mut self, from: Point, to: Point, button: MouseButton) -> Result<()> {
+        if self.tripped() {
+            return Ok(());
+        }
+        self.move_to(from)?;
+        let b = button_number(button);
+        self.fake(BUTTON_PRESS, b, 0, 0)?;
+        let steps = self.pacing.drag_steps;
+        for i in 1..=steps {
+            if self.tripped() {
+                // Never leave the button held down.
+                return self.fake(BUTTON_RELEASE, b, 0, 0);
+            }
+            self.move_to(drag_point(from, to, i, steps))?;
+        }
+        self.move_to(to)?;
+        thread::sleep(self.pacing.before_release);
+        self.fake(BUTTON_RELEASE, b, 0, 0)
+    }
+
+    fn scroll(&mut self, at: Point, dx: i32, dy: i32) -> Result<()> {
+        self.move_to(at)?;
+        for (button, n) in scroll_buttons(dx, dy) {
+            for _ in 0..n {
+                if self.tripped() {
+                    return Ok(());
+                }
+                self.fake(BUTTON_PRESS, button, 0, 0)?;
+                self.fake(BUTTON_RELEASE, button, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keycode_for(&mut self, sym: Keysym) -> Result<Option<(Keycode, bool)>> {
+        Ok(self.x()?.keyboard.find(sym))
+    }
+
+    fn press_sym(&mut self, sym: Keysym, held: &[Keysym]) -> Result<()> {
+        match self.keycode_for(sym)? {
+            Some((code, shift)) => self.press_code(code, shift, held),
+            None => {
+                let codes = self.borrow_spares(&[sym])?;
+                let pressed = self.press_code(codes[0], false, held);
+                self.return_spares(&codes)?;
+                pressed
+            }
+        }
+    }
+
+    fn press_code(&mut self, code: Keycode, shift: bool, held: &[Keysym]) -> Result<()> {
+        let mut mods: Vec<Keycode> = Vec::new();
+        for m in held {
+            let (code, _) = self
+                .keycode_for(*m)?
+                .ok_or_else(|| Error::InjectionFailed(format!("no keycode for modifier {m:#x}")))?;
+            mods.push(code);
+        }
+        if shift && !held.contains(&XK_SHIFT_L) {
+            if let Some((s, _)) = self.keycode_for(XK_SHIFT_L)? {
+                mods.push(s);
+            }
+        }
+        press_with_modifiers(code, &mods, |kind, key| self.fake(kind, key, 0, 0))
+    }
+
+    /// Maps spare keycodes to `syms` (one each, in order), what xdotool does for characters the
+    /// layout lacks, but for a whole group at once: clients refresh their keymap once per group
+    /// instead of twice per character (CJK text went at 19 characters a second).
+    fn borrow_spares(&mut self, syms: &[Keysym]) -> Result<Vec<Keycode>> {
+        let xc = self.x()?;
+        if syms.len() > xc.keyboard.spares.len() {
+            return Err(Error::InjectionFailed(
+                "no spare keycode for a character outside the layout".into(),
+            ));
+        }
+        let codes: Vec<Keycode> = xc.keyboard.spares[..syms.len()].to_vec();
+        for (code, sym) in codes.iter().zip(syms) {
+            xc.conn
+                .change_keyboard_mapping(1, *code, 2, &[*sym, *sym])
+                .map_err(|e| Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)))?;
+        }
+        xc.conn
+            .sync()
+            .map_err(|e| Error::InjectionFailed(x_err("sync", e)))?;
+        thread::sleep(MAPPING_SETTLE);
+        Ok(codes)
+    }
+
+    fn return_spares(&mut self, codes: &[Keycode]) -> Result<()> {
+        let xc = self.x()?;
+        xc.conn
+            .sync()
+            .map_err(|e| Error::InjectionFailed(x_err("sync", e)))?;
+        // The client must have handled the keys before the mapping changes back.
+        thread::sleep(MAPPING_SETTLE);
+        for code in codes {
+            xc.conn
+                .change_keyboard_mapping(1, *code, 2, &[0, 0])
+                .map_err(|e| Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)))?;
+        }
+        xc.conn
+            .flush()
+            .map_err(|e| Error::InjectionFailed(x_err("flush", e)))?;
+        Ok(())
+    }
+
+    fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
+        let sym =
+            key_sym(key).ok_or_else(|| Error::InjectionFailed(format!("unknown key: {key}")))?;
+        self.press_sym(sym, &held_syms(modifiers))
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        let text = text.replace("\r\n", "\n");
+        let syms: Vec<Keysym> = text
+            .chars()
+            .map(|c| match c {
+                '\n' | '\r' => XK_RETURN,
+                '\t' => XK_TAB,
+                c => char_sym(c),
+            })
+            .collect();
+        let capacity = self.x()?.keyboard.spares.len().max(1);
+        let mut start = 0;
+        while start < syms.len() {
+            // The longest run from `start` whose characters outside the layout fit the spares.
+            let mut missing: Vec<Keysym> = Vec::new();
+            let mut end = start;
+            while end < syms.len() {
+                let sym = syms[end];
+                if self.keycode_for(sym)?.is_none() && !missing.contains(&sym) {
+                    if missing.len() == capacity {
+                        break;
+                    }
+                    missing.push(sym);
+                }
+                end += 1;
+            }
+            let borrowed = if missing.is_empty() {
+                Vec::new()
+            } else {
+                self.borrow_spares(&missing)?
+            };
+            let typed = self.type_run(&syms[start..end], &missing, &borrowed);
+            if !borrowed.is_empty() {
+                self.return_spares(&borrowed)?;
+            }
+            if !typed? {
+                return Ok(());
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Presses `run`, where `missing[i]` is mapped on `borrowed[i]`. False when the fuse tripped.
+    fn type_run(
+        &mut self,
+        run: &[Keysym],
+        missing: &[Keysym],
+        borrowed: &[Keycode],
+    ) -> Result<bool> {
+        for sym in run {
+            if self.tripped() {
+                return Ok(false);
+            }
+            match missing.iter().position(|m| m == sym) {
+                Some(i) => self.press_code(borrowed[i], false, &[])?,
+                None => self.press_sym(*sym, &[])?,
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Injector for LinuxInjector {
+    fn inject(&mut self, action: &Action) -> Result<()> {
+        match action {
+            Action::MoveTo(p) => self.move_to(*p),
+            Action::Click { at, button, count } => self.click(*at, *button, *count),
+            Action::Drag { from, to, button } => self.drag(*from, *to, *button),
+            Action::Scroll { at, dx, dy } => self.scroll(*at, *dx, *dy),
+            Action::Key { key, modifiers } => self.key(key, *modifiers),
+            Action::TypeText(text) => self.type_text(text),
+            // run_batch never hands Wait to an injector; nothing to send.
+            Action::Wait(_) => Ok(()),
+        }
+    }
+}
+
+/// Presses `code` with `mods` held: the modifiers go down in order, the key down and up, the
+/// modifiers up in reverse. Whatever fails on the way, every modifier that went down and the
+/// key itself are released before the error is returned: a Control left held by XTEST would
+/// turn the person's next keys into shortcuts.
+fn press_with_modifiers(
+    code: Keycode,
+    mods: &[Keycode],
+    mut fake: impl FnMut(u8, Keycode) -> Result<()>,
+) -> Result<()> {
+    let mut down: Vec<Keycode> = Vec::with_capacity(mods.len());
+    let mut result = Ok(());
+    for m in mods {
+        match fake(KEY_PRESS, *m) {
+            Ok(()) => down.push(*m),
+            Err(e) => {
+                // It may have gone out before the error: release it too.
+                down.push(*m);
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        result = fake(KEY_PRESS, code);
+        let released = fake(KEY_RELEASE, code);
+        result = result.and(released);
+    }
+    for m in down.iter().rev() {
+        let released = fake(KEY_RELEASE, *m);
+        result = result.and(released);
+    }
+    result
+}
+
+fn root_xy(p: Point) -> (i16, i16) {
+    let clamp = |v: f64| v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+    (clamp(p.x), clamp(p.y))
+}
+
+fn button_number(b: MouseButton) -> u8 {
+    match b {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+    }
+}
+
+/// Wheel buttons and repeat counts: positive dy scrolls toward the end (button 5), positive
+/// dx toward the right (button 7).
+pub(crate) fn scroll_buttons(dx: i32, dy: i32) -> Vec<(u8, u32)> {
+    let mut out = Vec::new();
+    if dy != 0 {
+        out.push((if dy > 0 { 5 } else { 4 }, dy.unsigned_abs()));
+    }
+    if dx != 0 {
+        out.push((if dx > 0 { 7 } else { 6 }, dx.unsigned_abs()));
+    }
+    out
+}
+
+pub(crate) fn key_sym(key: &str) -> Option<Keysym> {
+    let named = match key {
+        "Enter" => 0xff0d,
+        "Tab" => 0xff09,
+        "Space" | " " => 0x20,
+        "Backspace" => 0xff08,
+        "Escape" => 0xff1b,
+        "Delete" => 0xffff,
+        "Insert" => 0xff63,
+        "Home" => 0xff50,
+        "End" => 0xff57,
+        "PageUp" => 0xff55,
+        "PageDown" => 0xff56,
+        "ArrowLeft" => 0xff51,
+        "ArrowUp" => 0xff52,
+        "ArrowRight" => 0xff53,
+        "ArrowDown" => 0xff54,
+        "Shift" => XK_SHIFT_L,
+        "Control" => XK_CONTROL_L,
+        "Alt" => XK_ALT_L,
+        "Meta" => XK_SUPER_L,
+        _ => {
+            if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+                return (1..=24).contains(&n).then(|| 0xffbe + n - 1);
+            }
+            let mut chars = key.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(char_sym(c)),
+                _ => None,
+            };
+        }
+    };
+    Some(named)
+}
+
+/// Keysym of a character: Latin-1 keysyms equal the code point, others use the Unicode range.
+pub(crate) fn char_sym(c: char) -> Keysym {
+    let cp = c as u32;
+    if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) {
+        cp
+    } else {
+        0x0100_0000 | cp
+    }
+}
+
+fn held_syms(m: Modifiers) -> Vec<Keysym> {
+    let mut v = Vec::new();
+    if m.control {
+        v.push(XK_CONTROL_L);
+    }
+    if m.alt {
+        v.push(XK_ALT_L);
+    }
+    if m.shift {
+        v.push(XK_SHIFT_L);
+    }
+    if m.meta {
+        v.push(XK_SUPER_L);
+    }
+    v
+}
+
+pub(crate) fn drag_point(from: Point, to: Point, i: u32, steps: u32) -> Point {
+    if steps == 0 {
+        return to;
+    }
+    let t = f64::from(i) / f64::from(steps);
+    Point {
+        x: from.x + (to.x - from.x) * t,
+        y: from.y + (to.y - from.y) * t,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safety probe
+// ---------------------------------------------------------------------------------------------
+
+#[path = "linux_atspi.rs"]
+mod atspi;
+use atspi::{Atspi, Focus};
+
+/// Window classes of dedicated password prompts (they may not publish accessibility). Password
+/// fields inside ordinary apps are found through AT-SPI (`linux_atspi.rs`).
+const PASSWORD_PROMPTS: &[&str] = &[
+    "pinentry",
+    "gcr-prompter",
+    "polkit",
+    "ssh-askpass",
+    "ksshaskpass",
+    "kwalletd",
+    "keyring",
+];
+
+struct ProbeConn {
+    conn: RustConnection,
+    root: Window,
+    atoms: Atoms,
+}
+
+struct Atoms {
+    client_list_stacking: Atom,
+    wm_pid: Atom,
+    active_window: Atom,
+    wm_state: Atom,
+    state_hidden: Atom,
+}
+
+fn intern(conn: &RustConnection, name: &str) -> std::result::Result<Atom, String> {
+    Ok(conn
+        .intern_atom(false, name.as_bytes())
+        .map_err(|e| x_err("InternAtom", e))?
+        .reply()
+        .map_err(|e| x_err("InternAtom", e))?
+        .atom)
+}
+
+impl ProbeConn {
+    fn open() -> std::result::Result<Self, String> {
+        let (conn, screen) = x11rb::connect(None).map_err(|e| x_err("connect to X", e))?;
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms {
+            client_list_stacking: intern(&conn, "_NET_CLIENT_LIST_STACKING")?,
+            wm_pid: intern(&conn, "_NET_WM_PID")?,
+            active_window: intern(&conn, "_NET_ACTIVE_WINDOW")?,
+            wm_state: intern(&conn, "_NET_WM_STATE")?,
+            state_hidden: intern(&conn, "_NET_WM_STATE_HIDDEN")?,
+        };
+        Ok(Self { conn, root, atoms })
+    }
+
+    fn cardinals(&self, window: Window, prop: Atom, kind: AtomEnum) -> Vec<u32> {
+        self.conn
+            .get_property(false, window, prop, kind, 0, 4096)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect()))
+            .unwrap_or_default()
+    }
+
+    fn pid(&self, window: Window) -> Option<i32> {
+        if let Some(pid) = self
+            .cardinals(window, self.atoms.wm_pid, AtomEnum::CARDINAL)
+            .first()
+        {
+            return Some(*pid as i32);
+        }
+        // Without a window manager the property sits on the client, one level down.
+        let tree = self.conn.query_tree(window).ok()?.reply().ok()?;
+        tree.children.iter().rev().find_map(|c| {
+            self.cardinals(*c, self.atoms.wm_pid, AtomEnum::CARDINAL)
+                .first()
+                .map(|p| *p as i32)
+        })
+    }
+
+    fn hidden(&self, window: Window) -> bool {
+        self.cardinals(window, self.atoms.wm_state, AtomEnum::ATOM)
+            .contains(&self.atoms.state_hidden)
+    }
+
+    fn viewable(&self, window: Window) -> bool {
+        self.conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE)
+    }
+
+    fn contains(&self, window: Window, x: i16, y: i16) -> bool {
+        let Some(geo) = self
+            .conn
+            .get_geometry(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        let Some(at) = self
+            .conn
+            .translate_coordinates(window, self.root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        let (x0, y0) = (i32::from(at.dst_x), i32::from(at.dst_y));
+        let (x, y) = (i32::from(x), i32::from(y));
+        x >= x0 && y >= y0 && x < x0 + i32::from(geo.width) && y < y0 + i32::from(geo.height)
+    }
+
+    /// Top-level windows, topmost first: the window manager's stacking list when there is
+    /// one, the root's children otherwise.
+    fn stack(&self) -> Vec<Window> {
+        let mut list = self.cardinals(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW);
+        if list.is_empty() {
+            list = self
+                .conn
+                .query_tree(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|t| t.children)
+                .unwrap_or_default();
+        }
+        list.reverse();
+        list
+    }
+
+    fn active(&self) -> Option<Window> {
+        let active = self
+            .cardinals(self.root, self.atoms.active_window, AtomEnum::WINDOW)
+            .first()
+            .copied()
+            .filter(|w| *w != 0);
+        active.or_else(|| {
+            let focus = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+            (focus > 1).then_some(focus)
+        })
+    }
+
+    fn class(&self, window: Window) -> String {
+        self.conn
+            .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).to_lowercase())
+            .unwrap_or_default()
+    }
+}
+
+/// Hit-testing and focus checks for [`GuardedInjector`](super::GuardedInjector).
+pub struct LinuxSafetyProbe {
+    overlay_pids: HashSet<i32>,
+    conn: OnceLock<std::result::Result<ProbeConn, String>>,
+    /// Reconnected after any error.
+    atspi: Mutex<Option<Atspi>>,
+}
+
+impl std::fmt::Debug for LinuxSafetyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxSafetyProbe")
+            .field("overlay_pids", &self.overlay_pids)
+            .finish()
+    }
+}
+
+impl LinuxSafetyProbe {
+    pub fn new(overlay_pids: impl IntoIterator<Item = i32>) -> Self {
+        Self {
+            overlay_pids: overlay_pids.into_iter().collect(),
+            conn: OnceLock::new(),
+            atspi: Mutex::new(None),
+        }
+    }
+
+    fn x(&self) -> Option<&ProbeConn> {
+        self.conn.get_or_init(ProbeConn::open).as_ref().ok()
+    }
+
+    /// Where process `pid`'s keyboard focus is, through AT-SPI.
+    fn focus_of(&self, pid: i32) -> Focus {
+        let mut slot = self.atspi.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Atspi::connect().ok();
+        }
+        let Some(bus) = slot.as_ref() else {
+            return Focus::Unknown;
+        };
+        let focus = bus.focus_of(pid);
+        if focus == Focus::Unknown {
+            // Maybe the bus went away: connect again next time.
+            *slot = None;
+        }
+        focus
+    }
+}
+
+impl SafetyProbe for LinuxSafetyProbe {
+    fn window_owner_at(&self, at: Point) -> Option<i32> {
+        let x = self.x()?;
+        let (px, py) = root_xy(at);
+        for w in x.stack() {
+            if !x.viewable(w) || x.hidden(w) || !x.contains(w, px, py) {
+                continue;
+            }
+            let pid = x.pid(w)?;
+            if !self.overlay_pids.contains(&pid) {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    fn frontmost_pid(&self) -> Option<i32> {
+        let x = self.x()?;
+        x.pid(x.active()?)
+    }
+
+    /// A focused password prompt window, or a password field focused in the frontmost app
+    /// (AT-SPI). Fails closed: no display, no accessibility answer, an app that publishes
+    /// nothing.
+    fn secure_input_active(&self) -> bool {
+        let Some(x) = self.x() else {
+            return true;
+        };
+        let Some(active) = x.active() else {
+            return false;
+        };
+        let class = x.class(active);
+        if PASSWORD_PROMPTS.iter().any(|p| class.contains(p)) {
+            return true;
+        }
+        let Some(pid) = x.pid(active) else {
+            return true;
+        };
+        self.focus_of(pid) != Focus::NotSecure
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysyms_for_named_keys_and_characters() {
+        assert_eq!(key_sym("Enter"), Some(0xff0d));
+        assert_eq!(key_sym("F1"), Some(0xffbe));
+        assert_eq!(key_sym("F12"), Some(0xffc9));
+        assert_eq!(key_sym("F25"), None);
+        assert_eq!(key_sym("a"), Some(0x61));
+        assert_eq!(key_sym("é"), Some(0xe9));
+        assert_eq!(key_sym("测"), Some(0x0100_6d4b));
+        assert_eq!(key_sym("ab"), None);
+        assert_eq!(char_sym('😀'), 0x0101_f600);
+    }
+
+    #[test]
+    fn shortcuts_press_and_release_their_modifiers() {
+        let mut sent = Vec::new();
+        press_with_modifiers(38, &[37, 50], |kind, key| {
+            sent.push((kind, key));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            sent,
+            vec![
+                (KEY_PRESS, 37),
+                (KEY_PRESS, 50),
+                (KEY_PRESS, 38),
+                (KEY_RELEASE, 38),
+                (KEY_RELEASE, 50),
+                (KEY_RELEASE, 37),
+            ]
+        );
+        // The key fails: it and both modifiers are still released, and the error comes back.
+        let mut sent = Vec::new();
+        let r = press_with_modifiers(38, &[37, 50], |kind, key| {
+            sent.push((kind, key));
+            if kind == KEY_PRESS && key == 38 {
+                Err(Error::InjectionFailed("lost".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            &sent[2..],
+            &[
+                (KEY_PRESS, 38),
+                (KEY_RELEASE, 38),
+                (KEY_RELEASE, 50),
+                (KEY_RELEASE, 37)
+            ]
+        );
+        // The second modifier fails: the key is never pressed, both modifiers are released.
+        let mut sent = Vec::new();
+        let r = press_with_modifiers(38, &[37, 50], |kind, key| {
+            sent.push((kind, key));
+            if kind == KEY_PRESS && key == 50 {
+                Err(Error::InjectionFailed("lost".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            sent,
+            vec![
+                (KEY_PRESS, 37),
+                (KEY_PRESS, 50),
+                (KEY_RELEASE, 50),
+                (KEY_RELEASE, 37)
+            ]
+        );
+    }
+
+    #[test]
+    fn wheel_buttons_follow_the_scroll_direction() {
+        assert_eq!(scroll_buttons(0, 3), vec![(5, 3)]);
+        assert_eq!(scroll_buttons(0, -2), vec![(4, 2)]);
+        assert_eq!(scroll_buttons(-1, 1), vec![(5, 1), (6, 1)]);
+        assert!(scroll_buttons(0, 0).is_empty());
+    }
+
+    #[test]
+    fn motion_delta_reads_the_first_two_axes_present() {
+        assert_eq!(motion_delta(&[0b11], &[3.0, -4.0]), (3.0, -4.0));
+        assert_eq!(motion_delta(&[0b10], &[5.0]), (0.0, 5.0));
+        assert_eq!(motion_delta(&[0b101], &[1.0, 9.0]), (1.0, 0.0));
+        assert_eq!(motion_delta(&[], &[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn pending_injections_are_settled_once_then_expire() {
+        // Shares the process-wide queue with nothing else in this unit test binary.
+        let t0 = Instant::now();
+        mark_injected();
+        mark_injected();
+        assert!(settle_xtest_event(Instant::now()));
+        assert!(settle_xtest_event(Instant::now()));
+        // Queue empty but inside the grace period of the last injection.
+        assert!(settle_xtest_event(Instant::now()));
+        // Long after: neither pending nor within grace.
+        assert!(!settle_xtest_event(t0 + Duration::from_secs(5)));
+    }
+}

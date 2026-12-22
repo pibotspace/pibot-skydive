@@ -1,0 +1,13 @@
+# Static CRT on Windows: the module and test binaries must run on machines without the
+# Visual C++ redistributable (a fresh Windows 11 has no vcruntime140.dll).
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# macOS 12.3: ScreenCaptureKit's per-app filters need it, and Electron needs 12 anyway. Without
+# it x86_64 defaults to 10.12, where the OS had no Swift runtime, so the linker points CoreMedia's
+# Swift overlay at @rpath and the x64 module fails to load. Only Apple targets read this.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.3"

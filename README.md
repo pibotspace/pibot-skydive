@@ -1,0 +1,125 @@
+# PiBot Skydive
+
+**The native real-time layer under Pi Bot's computer use.** It hands control back the moment
+the person touches the mouse or keyboard, injects tagged input at native speed with safety checks
+before every event, works in background windows without taking the desktop, and streams only the
+windows the person granted. Rust core, Node-API binding, macOS, Windows and Linux (X11).
+
+[English](README.md) · [中文](README.zh-CN.md)
+
+- **Instant handback.** Only events carrying the engine's own tag count as the Bot's; anything
+  else is the person, and the running batch stops. Measured from a real key press to the stop:
+  0.25–0.33 ms on macOS.
+- **Safe injection.** Before each event, in Rust: is the app granted, is it the app under the
+  point, is a password field focused. A refusal sends nothing.
+- **Background first.** Steps go through accessibility into a window behind the person's app, in
+  30–160 ms, without moving their pointer or changing the front app: on macOS clicks, menus,
+  sliders, scrolls and typing; on Windows and Linux what the app exposes (for example typing in
+  Notepad and GNOME Text Editor, or presses, sliders and scrolls in Firefox). What can't be done that way borrows the foreground for the one step
+  (about 0.3–0.5 s) and gives the app and pointer back.
+- **Granted windows only.** Live capture with ScreenCaptureKit (macOS), Windows.Graphics.Capture
+  (Windows) or XComposite (Linux), filtered to the granted apps, with frame diffing.
+
+## Status (2026-12-21)
+
+| | macOS 15+ | Windows 10 2004+ | Linux (X11) |
+|---|---|---|---|
+| Input guard: listen, tagged injection, fuse | ✓ CGEventTap + CGEvent | ✓ low-level hooks + SendInput | ✓ XInput2 + XTEST |
+| Safety checks before each event | ✓ | ✓ | ✓ (AT-SPI) |
+| Background operation and foreground borrowing | ✓ | ✓ UI Automation | ✓ AT-SPI |
+| Live capture | ✓ ScreenCaptureKit | ✓ per window | ✓ per window |
+
+Real-app checks (`scripts/app-matrix.mjs`): Safari, Chromium and TextEdit on macOS; Edge and
+Notepad on Windows 11 (24/24); Firefox and GNOME Text Editor on Ubuntu (25/25), each with another
+window covering the target. Pi Bot doesn't
+offer computer use on Wayland.
+
+## How Pi Bot uses it
+
+Pi Bot loads the module (`native/input-guard.node` in the app bundle; `PIBOT_INPUT_GUARD_MODULE`
+in development builds) in an Electron UtilityProcess, so permissions stay with Pi Bot.app and a
+native crash can't take the app down. Accessibility trees and element actions stay with
+`@trycua/cua-driver`; this engine adds what has to be real-time. Without the module, Pi Bot keeps
+working on its existing paths.
+
+```
+Pi Bot (Electron main / brain)
+  ├── @trycua/cua-driver   ──▶ accessibility trees, element actions, menus
+  └── skydive (UtilityProcess + napi-rs)
+        ├── input_guard    ──▶ input listening, tagged injection, fuse, background batches
+        └── capture        ──▶ live per-window streams, frame diffs
+```
+
+## JavaScript API
+
+```js
+const { InputGuardEngine, backgroundWindows, permissions } = require("./skydive.node");
+
+permissions();                          // { inputMonitoring, postEvents }; queries, never prompts
+const engine = new InputGuardEngine(overlayPids); // windows of these pids are ignored in hit tests
+engine.start();                         // starts listening; throws without Input Monitoring
+engine.setGrantedPids([pid]);           // everything else is refused
+
+// Foreground batch: tagged events, checked one by one.
+await engine.runBatch(JSON.stringify([
+  { type: "click", x: 100, y: 200 },
+  { type: "type", text: "hello" },
+  { type: "key", key: "Enter" },
+]));                                    // JSON: { executed, total, outcome: "completed" | "tripped" | "failed", ... }
+
+// Background batch into one window: nothing reaches the front app or the pointer.
+const [win] = backgroundWindows(pid);   // [{ id, title, frame, content }]
+await engine.runBackgroundBatch(pid, win.id, actionsJson);
+
+// Last resort: bring the window forward for this batch, then give the front and pointer back.
+await engine.runBorrowedBatch(pid, win.id, actionsJson);
+
+await engine.waitForTrip(30000);        // "user_input" | "voice" | "host_stop", or null on timeout
+engine.trip("voice");                   // voice barge-in uses the same fuse
+engine.reset();                         // the host re-arms after a stop
+engine.stop();
+```
+
+Capture:
+
+```js
+const { CaptureSession, screenCapturePermission } = require("./skydive.node");
+
+const session = CaptureSession.start({ pids: [pid], fps: 10 }, (frame) => {
+  // frame.kind: "key" | "delta" | "paused"; frame.regions: [{ x, y, width, height, data }] (BGRA)
+});
+await session.snapshot(500);            // a frame newer than this call
+session.update([pid, otherPid]);        // new grants without restarting
+session.stop();
+```
+
+On Windows and Linux, `WindowCapture` streams one granted window the same way.
+
+Actions, reports and permission fallbacks: [docs/architecture.md](docs/architecture.md).
+
+## Build and check
+
+```bash
+bash scripts/check.sh            # fmt, zero-warning build, clippy, tests, Node smoke test
+bash scripts/check-windows.sh    # cross-builds with cargo-xwin, runs in a Parallels Windows VM
+bash scripts/check-linux.sh      # cross-builds with cargo-zigbuild, runs in a Parallels Linux VM
+node scripts/app-matrix.mjs <path/to/skydive.node> safari chromium textedit   # real apps (macOS)
+bash scripts/check-apps-vm.sh windows|linux                                 # real apps in a VM
+```
+
+The macOS end-to-end tests need Input Monitoring for the terminal, and on macOS 27.3 also
+"System & App Protection Override" to post events.
+
+## Layout
+
+```
+crates/skydive-core/   Rust core: input_guard (fuse, arbiter, injectors, background, safety
+                       probes), capture (streams, diffs, latest frame), protocol
+crates/skydive-napi/   Node-API binding loaded by Pi Bot
+scripts/               checks, real-app matrix, VM helpers, demo
+docs/                  architecture (English and Chinese)
+```
+
+## Docs
+
+- [Architecture](docs/architecture.md) · [架构](docs/architecture.zh-CN.md)
