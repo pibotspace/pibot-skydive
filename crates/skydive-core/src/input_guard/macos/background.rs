@@ -238,7 +238,7 @@ pub(crate) fn set(element: &CFType, name: &'static str, value: &CFType) -> Resul
     }
 }
 
-fn window_id(element: &CFType) -> Option<u32> {
+pub(crate) fn window_id(element: &CFType) -> Option<u32> {
     let mut id = 0u32;
     // SAFETY: a live element and a valid out pointer.
     let err = unsafe { _AXUIElementGetWindow(element, &mut id) };
@@ -453,11 +453,20 @@ fn scroll_mark(
         })
         .collect();
     let (&first, &last) = (shown.first()?, shown.last()?);
-    let mut gaps: Vec<f64> = shown
-        .windows(2)
-        .map(|w| span(&leaves[w[1]].1).0 - span(&leaves[w[0]].1).0)
-        .filter(|g| *g > 0.5)
-        .collect();
+    // Rows, not leaves: a form row is a label and a field a few points apart, and counting
+    // those as two items made the pitch 4 pt and a 5-line scroll jump 25 rows (measured).
+    let mut row_starts: Vec<f64> = Vec::new();
+    let mut starts: Vec<(f64, f64)> = shown.iter().map(|&k| span(&leaves[k].1)).collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (a, b) in starts {
+        let same_row = row_starts
+            .last()
+            .is_some_and(|&top| a - top < ((b - a) / 2.0).max(MIN_SHOWN));
+        if !same_row {
+            row_starts.push(a);
+        }
+    }
+    let mut gaps: Vec<f64> = row_starts.windows(2).map(|w| w[1] - w[0]).collect();
     gaps.sort_by(f64::total_cmp);
     let pitch = gaps
         .get(gaps.len() / 2)
@@ -467,7 +476,14 @@ fn scroll_mark(
             b - a
         })
         .max(1.0);
-    let steps = ((f64::from(lines.unsigned_abs()) * LINE / pitch).ceil() as usize).max(1);
+    let per_row = shown.len() as f64 / row_starts.len().max(1) as f64;
+    // Chromium centres a hidden element it scrolls to, which adds about half the container to
+    // the move (5 lines moved a page 575 pt instead of 200); asking for that much less keeps a
+    // scroll from skipping past content. An engine that scrolls the least instead then moves
+    // less than asked, never more.
+    let wanted = f64::from(lines.unsigned_abs()) * LINE - (end - start) / 2.0;
+    let rows = (wanted / pitch).ceil().max(1.0);
+    let steps = ((rows * per_row).ceil() as usize).max(1);
     let k = if lines > 0 {
         if last + 1 >= leaves.len() {
             return None;
@@ -903,15 +919,16 @@ mod tests {
     #[test]
     fn scroll_mark_counts_items_past_the_last_visible_one() {
         let list = f(0.0, 0.0, 300.0, 100.0);
-        // Rows 0, 1 and the top half of 2 show; 2 lines (80 pt) on: row 2 + 2.
+        // Rows 0, 1 and the top half of 2 show. 2 lines (80 pt) less half the list (centring)
+        // is 30 pt: one row past row 2.
         let rows = clipped_rows(list, 0.0);
-        assert_eq!(scroll_mark(list, &rows, true, 2), Some(4));
+        assert_eq!(scroll_mark(list, &rows, true, 2), Some(3));
         // Past the end: the last row. Up from the top: nothing.
         assert_eq!(scroll_mark(list, &rows, true, 100), Some(19));
         assert_eq!(scroll_mark(list, &rows, true, -1), None);
-        // Scrolled 400 pt: rows 10..12 show; up 3 lines from row 10.
+        // Scrolled 400 pt: rows 10..12 show; up 3 lines (120 pt, less 50) is 2 rows from row 10.
         let rows = clipped_rows(list, 400.0);
-        assert_eq!(scroll_mark(list, &rows, true, -3), Some(7));
+        assert_eq!(scroll_mark(list, &rows, true, -3), Some(8));
         // At the end: nothing further down.
         let rows = clipped_rows(list, 700.0);
         assert_eq!(scroll_mark(list, &rows, true, 1), None);
@@ -928,9 +945,29 @@ mod tests {
             items.push((f(x, 0.0, 120.0, 40.0), false));
             items.push((f(x, 0.0, 43.0, 20.0), true));
         }
-        // Columns 0..2 show; 5 lines (200 pt) = 2 columns past column 2.
-        assert_eq!(scroll_mark(strip, &items, false, 5), Some(2 * 4 + 1));
+        // Columns 0..2 show; 5 lines (200 pt) less half the strip (150) is one column past 2.
+        assert_eq!(scroll_mark(strip, &items, false, 5), Some(2 * 3 + 1));
         assert_eq!(scroll_mark(strip, &items, false, -1), None);
+    }
+
+    #[test]
+    fn scroll_mark_counts_rows_of_several_leaves_once() {
+        // A form as Chromium reports it: each 60 pt row is a label and a field 4 pt lower;
+        // hidden rows are 0 x 0 at the far corner. Rows 0..4 show in a 300 pt page.
+        let page = f(0.0, 0.0, 600.0, 300.0);
+        let mut items = Vec::new();
+        for i in 0..30 {
+            let y = f64::from(i) * 60.0;
+            let (label, field) = if y + 23.0 <= 300.0 {
+                (f(20.0, y, 66.0, 23.0), f(90.0, y + 4.0, 147.0, 21.0))
+            } else {
+                (f(600.0, 300.0, 0.0, 0.0), f(600.0, 300.0, 0.0, 0.0))
+            };
+            items.push((label, true));
+            items.push((field, true));
+        }
+        // 12 lines (480 pt) less 150 is 330 pt: 6 rows (12 leaves) past the last shown field.
+        assert_eq!(scroll_mark(page, &items, true, 12), Some(9 + 12));
     }
 
     #[test]

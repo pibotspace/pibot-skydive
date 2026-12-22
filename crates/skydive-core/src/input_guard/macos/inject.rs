@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -25,6 +25,7 @@ use objc2_core_graphics::{
     CGPreflightPostEventAccess, CGRequestPostEventAccess, CGScrollEventUnit,
 };
 
+use super::probe::focus_mark;
 use crate::input_guard::{Action, Fuse, Injector, Modifiers, MouseButton, Point, INJECT_MAGIC};
 use crate::{Error, Result};
 
@@ -258,6 +259,7 @@ impl MacInjector {
             ));
         }
         let ours = board.changeCount();
+        let before = focus_mark();
         let pasted = self.key(
             "v",
             Modifiers {
@@ -265,8 +267,25 @@ impl MacInjector {
                 ..Modifiers::default()
             },
         );
-        // The app reads the pasteboard when it handles Cmd+V, some time after the event.
-        thread::sleep(PASTE_SETTLE);
+        // The app reads the pasteboard when it handles Cmd+V, some time after the event. Where
+        // the focused field reports its selection, the paste moving it shows the app is done
+        // (typically within tens of ms); otherwise wait the fixed time.
+        let posted = Instant::now();
+        let mut handled = false;
+        if before.is_some() {
+            while posted.elapsed() < PASTE_SETTLE {
+                thread::sleep(PASTE_POLL);
+                if focus_mark().is_some_and(|now| Some(now) != before) {
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            thread::sleep(PASTE_AFTER_CHANGE);
+        } else if let Some(rest) = PASTE_SETTLE.checked_sub(posted.elapsed()) {
+            thread::sleep(rest);
+        }
         // Someone else wrote the pasteboard meanwhile (the user copied): theirs wins.
         if board.changeCount() == ours {
             restore_pasteboard(&board, saved);
@@ -275,8 +294,13 @@ impl MacInjector {
     }
 }
 
-/// How long an app gets to read the pasteboard after Cmd+V before the old contents return.
+/// How long an app gets to read the pasteboard after Cmd+V before the old contents return,
+/// when its focused field cannot show that the paste has landed.
 const PASTE_SETTLE: Duration = Duration::from_millis(250);
+const PASTE_POLL: Duration = Duration::from_millis(5);
+/// Margin after the field changed, for apps that update the field before their paste handler
+/// has returned.
+const PASTE_AFTER_CHANGE: Duration = Duration::from_millis(15);
 
 /// Types that tell clipboard managers not to record or show an entry (nspasteboard.org).
 const PASTEBOARD_MARKERS: [&str; 3] = [

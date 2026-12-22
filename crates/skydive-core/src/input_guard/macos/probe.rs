@@ -83,6 +83,10 @@ const AX_NO_VALUE: i32 = -25212;
 const SECURE_PARENT_DEPTH: usize = 4;
 const AX_VALUE_CG_POINT: u32 = 1;
 const AX_VALUE_CG_SIZE: u32 = 2;
+const AX_VALUE_CF_RANGE: u32 = 4;
+/// Short: the mark is read while waiting for a paste, and a slow answer only means waiting the
+/// fixed time instead.
+const FOCUS_MARK_TIMEOUT_SECONDS: f32 = 0.1;
 const DOCK_BUNDLE_ID: &str = "com.apple.dock";
 
 /// One on-screen window, as needed for hit-testing.
@@ -232,6 +236,54 @@ fn focus_is_secure() -> bool {
         }
     }
     false
+}
+
+/// Where the keyboard focus's text stands, as far as its element says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusMark {
+    /// Selection start and length.
+    range: Option<(isize, isize)>,
+    /// Character count.
+    count: Option<i64>,
+}
+
+/// The front app's focused element's [`FocusMark`]; `None` when there is no readable focused
+/// element or it reports neither. A paste moves the selection, so a change shows that the app
+/// has handled it (and read the pasteboard).
+pub(crate) fn focus_mark() -> Option<FocusMark> {
+    let pid = focused_app_pid()?;
+    // SAFETY: returns a +1 AXUIElement (or null), taken over by `from_raw`.
+    let app = NonNull::new(unsafe { AXUIElementCreateApplication(pid) })
+        .map(|v| unsafe { CFRetained::from_raw(v) })?;
+    // SAFETY: `app` is a live AXUIElement.
+    unsafe { AXUIElementSetMessagingTimeout(&app, FOCUS_MARK_TIMEOUT_SECONDS) };
+    let field = ax_attribute(&app, "AXFocusedUIElement")?;
+    // SAFETY: `field` is a live AXUIElement.
+    unsafe { AXUIElementSetMessagingTimeout(&field, FOCUS_MARK_TIMEOUT_SECONDS) };
+    let range = ax_attribute(&field, "AXSelectedTextRange").and_then(|value| {
+        let mut range = CfRange::default();
+        // SAFETY: `range` matches the CFRange layout AX fills for this value type.
+        (unsafe {
+            AXValueGetValue(
+                &value,
+                AX_VALUE_CF_RANGE,
+                (&mut range as *mut CfRange).cast(),
+            )
+        } != 0)
+            .then_some((range.location, range.length))
+    });
+    let count = ax_attribute(&field, "AXNumberOfCharacters")
+        .and_then(|v| v.downcast::<CFNumber>().ok())
+        .and_then(|n| n.as_i64());
+    (range.is_some() || count.is_some()).then_some(FocusMark { range, count })
+}
+
+/// `CFRange`, as accessibility stores a selection.
+#[repr(C)]
+#[derive(Default)]
+struct CfRange {
+    location: isize,
+    length: isize,
 }
 
 /// The process that owns keyboard focus, asked live; `None` (deny) when it cannot be read or

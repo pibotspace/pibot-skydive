@@ -8,10 +8,11 @@
 //! nothing is given back: they are using the machine, and pulling their app forward under them
 //! would fight them.
 //!
-//! The cost (measured 2026-12-21, Safari and an Electron Chromium behind another app on the
-//! same Space): 100-145 ms until the target is in front with its window shown, the step itself
-//! (a shortcut and a word: ~330 ms), 17-63 ms to give the front back; the pointer comes back to
-//! the point. It is visible: the target's window shows for about half a second. A window on
+//! The cost (Safari and an Electron Chromium behind TextEdit on the same Space, keyboard
+//! layout without ASCII so text goes in by paste): 45-140 ms until the target is in front with
+//! its window key, the step itself (a shortcut and a word: 85-120 ms), 15-35 ms to give the
+//! front back; the pointer comes back to the point. It is visible: the target's window shows
+//! for about a fifth of a second. A window on
 //! another Space would also slide the Space over and back (not measured).
 //!
 //! "In front" means the target window is the frontmost normal window, not only that its app is
@@ -33,7 +34,8 @@ use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 
-use super::background::{application, on_current_space, perform, resolve_window, set};
+use super::background::{application, on_current_space, perform, resolve_window, set, window_id};
+use super::secure_scan::attribute;
 use super::MacSafetyProbe;
 use crate::input_guard::{Fuse, FuseState, Point, SafetyProbe, TripReason};
 use crate::{Error, Result};
@@ -56,8 +58,13 @@ const UNCOVER_WITHIN: Duration = Duration::from_millis(600);
 const RAISE_AGAIN: Duration = Duration::from_millis(150);
 /// How often the target is brought forward again when the app in front takes it back.
 const STAY_TRIES: usize = 3;
-/// Pause once the target is in front, for its window to take key status before input.
+/// Pause once the target is in front, for its window to take key status before input, when
+/// the app does not say which window is focused.
 const SETTLE: Duration = Duration::from_millis(60);
+/// Margin once the app reports the target as its focused window: keys sent at that point
+/// landed in 6 of 6 runs each from Safari and Chromium, and the full settle was most of the
+/// activation time.
+const SETTLE_KEYED: Duration = Duration::from_millis(15);
 
 /// What a borrow cost.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -136,6 +143,35 @@ fn wait_within(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Waits for the target window to take key status: until the app names it as its focused
+/// window (then a short margin), at most [`SETTLE`]. Stops at once when the person takes over.
+fn settle(pid: i32, window: u32, taken: impl Fn() -> bool) {
+    let started = Instant::now();
+    let keyed = || {
+        application(pid)
+            .and_then(|app| attribute(&app, "AXFocusedWindow"))
+            .and_then(|focused| window_id(&focused))
+            == Some(window)
+    };
+    let mut is_key = false;
+    while started.elapsed() < SETTLE && !taken() {
+        if keyed() {
+            is_key = true;
+            break;
+        }
+        thread::sleep(SWITCH_POLL);
+    }
+    if taken() {
+        return;
+    }
+    let rest = if is_key {
+        SETTLE_KEYED
+    } else {
+        SETTLE.saturating_sub(started.elapsed())
+    };
+    thread::sleep(rest);
+}
+
 fn ms(d: Duration) -> u64 {
     d.as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -201,7 +237,7 @@ pub fn borrow_foreground<R>(
         }
     }
     if !taken() {
-        thread::sleep(SETTLE);
+        settle(pid, window, taken);
     }
     // The app in front could take the front back right after the switch (a keyboard step behind
     // TextEdit or Finder was refused with that app in front 3 of 3 times from the Electron
@@ -212,7 +248,7 @@ pub fn borrow_foreground<R>(
         }
         set_frontmost(pid);
         if wait_within(UNCOVER_WITHIN, || in_front() || taken()) && !taken() {
-            thread::sleep(SETTLE);
+            settle(pid, window, taken);
         }
     }
     let activate_ms = ms(started.elapsed());
