@@ -15,9 +15,10 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
-use objc2_core_foundation::{CFArray, CFDictionary, CGRect};
+use objc2_core_foundation::{CFArray, CFDictionary, CGPoint, CGRect};
 use objc2_core_graphics::{
-    CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGDisplayBounds, CGError, CGGetDisplaysWithPoint, CGMainDisplayID,
+    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
     CGRequestScreenCaptureAccess,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
@@ -165,6 +166,25 @@ pub fn permission_granted() -> bool {
 /// Shows the system prompt where the OS still prompts; call only from a user action.
 pub fn request_permission() -> bool {
     CGRequestScreenCaptureAccess()
+}
+
+/// The display showing global point (`x`, `y`) in logical points, if any.
+pub fn display_at(x: f64, y: f64) -> Option<u32> {
+    let (mut id, mut count) = (0u32, 0u32);
+    // SAFETY: room for one display id and the count, as the call is told.
+    let err = unsafe { CGGetDisplaysWithPoint(CGPoint { x, y }, 1, &mut id, &mut count) };
+    (err == CGError::Success && count > 0).then_some(id)
+}
+
+/// A display's frame in global logical points (origin top-left of the main display).
+pub fn display_bounds(display_id: u32) -> RectF {
+    let r = CGDisplayBounds(display_id);
+    RectF {
+        x: r.origin.x,
+        y: r.origin.y,
+        width: r.size.width,
+        height: r.size.height,
+    }
 }
 
 fn error_text(err: *mut NSError) -> String {
@@ -460,6 +480,12 @@ impl CaptureSession {
     /// The display being captured (`CGDirectDisplayID`).
     pub fn display_id(&self) -> u32 {
         self.stream.display_id
+    }
+
+    /// The captured display's frame in global logical points, read now (it moves when the
+    /// person rearranges displays). Frame pixels map onto it at `frame width / bounds width`.
+    pub fn display_bounds(&self) -> RectF {
+        display_bounds(self.stream.display_id)
     }
 
     /// Granted processes the stream could not include at start (not yet known to the system);

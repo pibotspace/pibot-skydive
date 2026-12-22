@@ -71,11 +71,16 @@ const session = CaptureSession.start({ pids: [pid], fps: 10 }, (frame) => {
   // frame.kind："key" | "delta" | "paused"；frame.regions：[{ x, y, width, height, data }]（BGRA）
 });
 await session.snapshot(500);            // 拿一帧比这次调用更新的画面
+// 同上，但按区域（全局点坐标）裁剪、缩小，并在 JS 线程之外编成 JPEG：
+const img = await session.snapshotImage({ region: windowFrame, maxEdge: 1568, maxBytes: 800 * 1024 });
+// img: { width, height, mimeType: "image/jpeg", data: Buffer, region, coverage, uniform, quality }
 session.update([pid, otherPid]);        // 授权变化时换过滤条件，不重启采流
 session.stop();
 ```
 
-Windows 和 Linux 上用 `WindowCapture` 按同样方式采集单个授权窗口。
+Windows 和 Linux 上用 `WindowCapture` 按同样方式采集单个授权窗口，那里 `snapshotImage({ region })` 用的是窗口像素坐标。
+
+JPEG 编码用的是 [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder)，它部分基于 Independent JPEG Group 的工作。
 
 动作与报告格式、权限缺失时的回退规则见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)。
 

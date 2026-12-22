@@ -89,11 +89,20 @@ const session = CaptureSession.start({ pids: [pid], fps: 10 }, (frame) => {
   // frame.kind: "key" | "delta" | "paused"; frame.regions: [{ x, y, width, height, data }] (BGRA)
 });
 await session.snapshot(500);            // a frame newer than this call
+// The same, cropped to a region (global points), scaled down and JPEG-encoded off the JS thread:
+const img = await session.snapshotImage({ region: windowFrame, maxEdge: 1568, maxBytes: 800 * 1024 });
+// img: { width, height, mimeType: "image/jpeg", data: Buffer, region, coverage, uniform, quality }
 session.update([pid, otherPid]);        // new grants without restarting
 session.stop();
+
+const display = displayAt(x, y);        // the display under a point, for start({ displayId })
 ```
 
-On Windows and Linux, `WindowCapture` streams one granted window the same way.
+On Windows and Linux, `WindowCapture` streams one granted window the same way; there
+`snapshotImage({ region })` takes window pixels.
+
+JPEG encoding uses [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder), which is based in part
+on the work of the Independent JPEG Group.
 
 Actions, reports and permission fallbacks: [docs/architecture.md](docs/architecture.md).
 

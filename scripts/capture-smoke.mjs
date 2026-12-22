@@ -109,6 +109,28 @@ for (let i = 0; i < 3; i++) {
 }
 step("snapshot() returns a newer full image within a few frames");
 
+// snapshotImage: crop by global points, downscale, JPEG within the budget.
+const bounds = session.displayBounds;
+assert.ok(bounds.width > 0 && bounds.height > 0, "displayBounds");
+assert.equal(mod.displayAt(bounds.x + 1, bounds.y + 1), session.displayId, "displayAt() finds the display");
+const whole = await session.snapshotImage({ maxEdge: 800, maxBytes: 200 * 1024 });
+assert.equal(whole.mimeType, "image/jpeg");
+assert.ok(Math.max(whole.width, whole.height) <= 800, "maxEdge honoured");
+assert.ok(whole.data.length <= 200 * 1024, `JPEG ${whole.data.length} bytes over budget`);
+assert.equal(whole.data[0], 0xff);
+assert.equal(whole.data[1], 0xd8);
+assert.ok(whole.coverage > 0 && whole.coverage <= 1, `coverage ${whole.coverage}`);
+assert.ok(Math.abs(whole.region.width - bounds.width) < 1, "whole display region");
+const part = { x: bounds.x + 10, y: bounds.y + 10, width: 200, height: 100 };
+const crop = await session.snapshotImage({ region: part, format: "bgra" });
+assert.equal(crop.mimeType, "image/x-bgra");
+assert.equal(crop.data.length, crop.width * crop.height * 4);
+assert.ok(crop.region.x <= part.x && crop.region.x + crop.region.width >= part.x + part.width, "crop covers the region");
+assert.ok(crop.region.width < part.width + 2, "crop stays near the region");
+await assert.rejects(session.snapshotImage({ region: { x: -1e6, y: -1e6, width: 10, height: 10 } }), /outside/);
+assert.throws(() => session.snapshotImage({ format: "png" }), /format/);
+step(`snapshotImage(): ${whole.width}x${whole.height} JPEG ${whole.data.length} B, q${whole.quality}, region crop`);
+
 // 不带回调的会话只服务快照，也不吊住进程。
 const quiet = mod.CaptureSession.start({ pids: [host, 999999], fps: 10 });
 assert.deepEqual(quiet.missingPids, [999999]);

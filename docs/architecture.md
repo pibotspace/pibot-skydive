@@ -147,6 +147,14 @@ not using, without changing the front app or moving the pointer.
   hidden or closed.
 - **Snapshots:** `snapshot(timeoutMs)` returns a frame newer than the call. The system keeps
   delivering frames on a still screen, and those frames serve as a heartbeat.
+- **Images:** `snapshotImage({ region, maxEdge, maxBytes })` waits like `snapshot`, then crops,
+  scales down by area averaging and encodes a JPEG on a worker thread, so only the encoded bytes
+  cross into JavaScript. Quality steps down (80, 65, 50, 40) and then the size (×0.75, not below
+  320 px) until the image fits the byte budget. Pixels outside the granted windows come out grey.
+  `coverage` is the share of the region a granted window showed, and `uniform` flags a single
+  colour; together they tell the host when to capture another way, for example because the
+  window is on another Space. On macOS the region is in global logical points and `displayAt`
+  picks the display to capture; on Windows and Linux it is in window pixels.
 - **New processes:** a process that wasn't visible when the stream started is reported in
   `missingPids`; the host calls `update()` once it has a window.
 - **Frame rate:** Windows delivers a frame on every composition, so frames go through a one-slot

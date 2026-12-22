@@ -14,9 +14,11 @@ use napi::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunctionCallMod
 use napi::{Env, Error, Status, Task};
 use napi_derive::napi;
 
+use skydive_core::capture::{
+    encode_jpeg, prepare, DiffConfig, FrameEvent, ImageRequest, LatestFrame, Rect, Snapshot,
+};
 #[cfg(target_os = "macos")]
-use skydive_core::capture::{CaptureOptions, CaptureSession};
-use skydive_core::capture::{DiffConfig, FrameEvent, LatestFrame, Snapshot};
+use skydive_core::capture::{CaptureOptions, CaptureSession, RectF};
 #[cfg(any(windows, target_os = "linux"))]
 use skydive_core::capture::{WindowCaptureOptions, WindowCaptureSession};
 
@@ -26,6 +28,9 @@ const MAX_QUEUED_FRAMES: usize = 4;
 /// Default and upper bound of `snapshot(timeoutMs)`.
 const SNAPSHOT_DEFAULT_MS: u32 = 1000;
 const SNAPSHOT_MAX_MS: u32 = 10_000;
+/// `snapshotImage` defaults: the longest edge vision models take in, and a typical per-image budget.
+const IMAGE_MAX_EDGE: u32 = 1568;
+const IMAGE_MAX_BYTES: u32 = 800 * 1024;
 
 /// Whether capture may run: Screen Recording on macOS, `Windows.Graphics.Capture` support on
 /// Windows, Composite + DAMAGE on the X display on Linux. Never prompts.
@@ -179,6 +184,227 @@ impl Task for SnapshotTask {
     }
 }
 
+#[napi(object)]
+#[derive(Clone, Copy)]
+pub struct ImageRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[napi(object)]
+pub struct SnapshotImageOptions {
+    /// Wait for a delivery after this call (default 1000 ms, at most 10 000).
+    pub timeout_ms: Option<u32>,
+    /// The part to return: global logical points for `CaptureSession`, window pixels for
+    /// `WindowCapture`. Absent: the whole capture. Clipped to the capture.
+    pub region: Option<ImageRegion>,
+    /// Longest edge of the result in pixels (default 1568); the image is only scaled down.
+    pub max_edge: Option<u32>,
+    /// JPEG byte budget (default 800 KiB): quality, then size, give way until it fits.
+    pub max_bytes: Option<u32>,
+    /// "jpeg" (default) or "bgra" (cropped and scaled pixels, no budget).
+    pub format: Option<String>,
+}
+
+#[napi(object)]
+pub struct SnapshotImage {
+    pub width: u32,
+    pub height: u32,
+    /// "image/jpeg", or "image/x-bgra" for compact BGRA pixels.
+    pub mime_type: String,
+    pub data: Buffer,
+    /// JPEG quality used; 0 for BGRA.
+    pub quality: u32,
+    /// The area the image shows, in the units of the request's `region`.
+    pub region: ImageRegion,
+    /// Share of that area where a granted window showed something (0..1). Low coverage means
+    /// the window is not on this display or Space, or is minimised.
+    pub coverage: f64,
+    /// Every shown pixel had one colour: a blank surface.
+    pub uniform: bool,
+}
+
+/// Maps a request region to frame pixels and the frame crop back to the request's units.
+#[derive(Clone, Copy)]
+struct Geometry {
+    /// Request units of the frame's top-left corner.
+    origin: (f64, f64),
+    /// Frame pixels per request unit.
+    scale: f64,
+}
+
+impl Geometry {
+    fn to_pixels(self, r: ImageRegion) -> Option<Rect> {
+        let x0 = ((r.x - self.origin.0) * self.scale).floor().max(0.0);
+        let y0 = ((r.y - self.origin.1) * self.scale).floor().max(0.0);
+        let x1 = ((r.x + r.width - self.origin.0) * self.scale).ceil();
+        let y1 = ((r.y + r.height - self.origin.1) * self.scale).ceil();
+        (x1 > x0 && y1 > y0 && x1.is_finite() && y1.is_finite()).then(|| Rect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: (x1 - x0).min(u32::MAX as f64) as u32,
+            height: (y1 - y0).min(u32::MAX as f64) as u32,
+        })
+    }
+
+    fn to_units(self, r: Rect) -> ImageRegion {
+        ImageRegion {
+            x: self.origin.0 + r.x as f64 / self.scale,
+            y: self.origin.1 + r.y as f64 / self.scale,
+            width: r.width as f64 / self.scale,
+            height: r.height as f64 / self.scale,
+        }
+    }
+}
+
+/// Where the session's frame sits in request units, once its pixel width is known.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// Window pixels: the frame is the window (Windows and Linux).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Window,
+    /// A display in global points; the scale comes from the frame's width.
+    #[cfg(target_os = "macos")]
+    Display(RectF),
+}
+
+impl Placement {
+    fn geometry(self, frame_width: u32) -> Geometry {
+        match self {
+            Placement::Window => {
+                // The frame is the window itself: one pixel per pixel.
+                let _ = frame_width;
+                Geometry {
+                    origin: (0.0, 0.0),
+                    scale: 1.0,
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Placement::Display(b) => Geometry {
+                origin: (b.x, b.y),
+                scale: if b.width > 0.0 {
+                    frame_width as f64 / b.width
+                } else {
+                    1.0
+                },
+            },
+        }
+    }
+}
+
+/// Waits off the JS thread for the first delivery after the request, then crops, scales and
+/// encodes there too.
+pub struct SnapshotImageTask {
+    wait: SnapshotTask,
+    placement: Placement,
+    region: Option<ImageRegion>,
+    max_edge: u32,
+    max_bytes: u32,
+    bgra: bool,
+}
+
+impl Task for SnapshotImageTask {
+    type Output = SnapshotImage;
+    type JsValue = SnapshotImage;
+
+    fn compute(&mut self) -> napi::Result<SnapshotImage> {
+        let shot = self.wait.compute()?;
+        let geometry = self.placement.geometry(shot.width);
+        let crop = match self.region {
+            Some(r) => Some(geometry.to_pixels(r).ok_or_else(|| {
+                Error::new(Status::InvalidArg, "region outside the capture".to_string())
+            })?),
+            None => None,
+        };
+        if self.bgra {
+            let px = prepare(shot.width, shot.height, &shot.bgra, crop, self.max_edge)
+                .map_err(core_error)?;
+            return Ok(SnapshotImage {
+                width: px.width,
+                height: px.height,
+                mime_type: "image/x-bgra".into(),
+                data: px.bgra.into(),
+                quality: 0,
+                region: geometry.to_units(px.crop),
+                coverage: px.coverage as f64,
+                uniform: px.uniform,
+            });
+        }
+        let out = encode_jpeg(
+            shot.width,
+            shot.height,
+            &shot.bgra,
+            &ImageRequest {
+                crop,
+                max_edge: self.max_edge,
+                max_bytes: self.max_bytes as usize,
+            },
+        )
+        .map_err(core_error)?;
+        Ok(SnapshotImage {
+            width: out.width,
+            height: out.height,
+            mime_type: "image/jpeg".into(),
+            data: out.jpeg.into(),
+            quality: out.quality as u32,
+            region: geometry.to_units(out.crop),
+            coverage: out.coverage as f64,
+            uniform: out.uniform,
+        })
+    }
+
+    fn resolve(&mut self, _env: Env, out: SnapshotImage) -> napi::Result<SnapshotImage> {
+        Ok(out)
+    }
+}
+
+fn snapshot_image_task(
+    latest: Option<Arc<LatestFrame>>,
+    placement: Placement,
+    opts: Option<SnapshotImageOptions>,
+) -> napi::Result<AsyncTask<SnapshotImageTask>> {
+    let opts = opts.unwrap_or(SnapshotImageOptions {
+        timeout_ms: None,
+        region: None,
+        max_edge: None,
+        max_bytes: None,
+        format: None,
+    });
+    let bgra = match opts.format.as_deref() {
+        None | Some("jpeg") => false,
+        Some("bgra") => true,
+        Some(_) => {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "format must be jpeg or bgra",
+            ))
+        }
+    };
+    let max_edge = opts.max_edge.unwrap_or(IMAGE_MAX_EDGE);
+    if max_edge == 0 {
+        return Err(Error::new(Status::InvalidArg, "maxEdge must be above 0"));
+    }
+    if let Some(r) = opts.region {
+        if !(r.x.is_finite() && r.y.is_finite() && r.width > 0.0 && r.height > 0.0) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "region must have a positive size",
+            ));
+        }
+    }
+    let wait = snapshot_wait(latest, opts.timeout_ms);
+    Ok(AsyncTask::new(SnapshotImageTask {
+        wait,
+        placement,
+        region: opts.region,
+        max_edge,
+        max_bytes: opts.max_bytes.unwrap_or(IMAGE_MAX_BYTES).max(1),
+        bgra,
+    }))
+}
+
 /// Validated frame rate and diff settings shared by both session kinds.
 fn tuning(
     fps: Option<u32>,
@@ -256,6 +482,11 @@ fn snapshot_task(
     latest: Option<Arc<LatestFrame>>,
     timeout_ms: Option<u32>,
 ) -> AsyncTask<SnapshotTask> {
+    AsyncTask::new(snapshot_wait(latest, timeout_ms))
+}
+
+/// The wait behind a snapshot, started now: "newer" means newer than this call.
+fn snapshot_wait(latest: Option<Arc<LatestFrame>>, timeout_ms: Option<u32>) -> SnapshotTask {
     let latest = latest.unwrap_or_else(|| {
         let closed = Arc::new(LatestFrame::new());
         closed.close();
@@ -266,11 +497,11 @@ fn snapshot_task(
     let ms = timeout_ms
         .unwrap_or(SNAPSHOT_DEFAULT_MS)
         .clamp(1, SNAPSHOT_MAX_MS);
-    AsyncTask::new(SnapshotTask {
+    SnapshotTask {
         latest,
         after,
         timeout: std::time::Duration::from_millis(u64::from(ms)),
-    })
+    }
 }
 
 fn core_error(e: skydive_core::Error) -> Error {
@@ -355,6 +586,33 @@ impl CaptureSessionJs {
         ))
     }
 
+    /// Like `snapshot`, but cropped to `region` (global logical points), scaled to `maxEdge`
+    /// and JPEG-encoded within `maxBytes`, off the JS thread: the picture to send a model.
+    #[napi(ts_return_type = "Promise<SnapshotImage>")]
+    pub fn snapshot_image(
+        &self,
+        opts: Option<SnapshotImageOptions>,
+    ) -> napi::Result<AsyncTask<SnapshotImageTask>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_image_task(
+            inner.as_ref().map(|s| s.latest()),
+            Placement::Display(skydive_core::capture::display_bounds(self.display_id)),
+            opts,
+        )
+    }
+
+    /// The captured display's frame in global logical points.
+    #[napi(getter)]
+    pub fn display_bounds(&self) -> ImageRegion {
+        let b = skydive_core::capture::display_bounds(self.display_id);
+        ImageRegion {
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+        }
+    }
+
     /// Stops the capture; no callback runs afterwards. Safe to call twice.
     #[napi]
     pub fn stop(&self) -> napi::Result<()> {
@@ -373,6 +631,14 @@ impl CaptureSessionJs {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     }
+}
+
+/// The display showing global point (`x`, `y`) in logical points (`CGDirectDisplayID`), or
+/// null: what `CaptureSession.start({ displayId })` should capture for a window there.
+#[cfg(target_os = "macos")]
+#[napi]
+pub fn display_at(x: f64, y: f64) -> Option<u32> {
+    skydive_core::capture::display_at(x, y)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -432,6 +698,16 @@ impl WindowCaptureJs {
             inner.as_ref().map(|s| s.latest()),
             timeout_ms,
         ))
+    }
+
+    /// See `CaptureSession.snapshotImage`; `region` is in the window's own pixels.
+    #[napi(ts_return_type = "Promise<SnapshotImage>")]
+    pub fn snapshot_image(
+        &self,
+        opts: Option<SnapshotImageOptions>,
+    ) -> napi::Result<AsyncTask<SnapshotImageTask>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_image_task(inner.as_ref().map(|s| s.latest()), Placement::Window, opts)
     }
 
     /// Stops the capture; no callback runs afterwards. Safe to call twice.

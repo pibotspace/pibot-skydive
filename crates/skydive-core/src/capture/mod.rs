@@ -6,13 +6,15 @@ mod pipeline;
 pub use pipeline::{crop, points_to_pixels, FrameEvent, FrameStatus, Pipeline, RectF};
 mod latest;
 pub use latest::{LatestFrame, Snapshot};
+mod encode;
+pub use encode::{encode_jpeg, prepare, EncodedImage, ImageRequest, Pixels};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    permission_granted as screen_capture_permission, request_permission as request_screen_capture,
-    CaptureOptions, CaptureSession,
+    display_at, display_bounds, permission_granted as screen_capture_permission,
+    request_permission as request_screen_capture, CaptureOptions, CaptureSession,
 };
 
 #[cfg(windows)]
