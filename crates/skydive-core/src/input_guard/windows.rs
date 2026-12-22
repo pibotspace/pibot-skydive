@@ -36,8 +36,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, WaitForInputIdle,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::HiDpi::{
@@ -77,7 +77,8 @@ use crate::{Error, Result};
 #[path = "windows_background.rs"]
 pub mod background;
 pub use background::{
-    background_windows, borrow_foreground, BackgroundInjector, BorrowReport, WindowInfo,
+    background_windows, borrow_foreground, returning_foreground, BackgroundInjector, BorrowReport,
+    WindowInfo,
 };
 
 /// How long [`InputListener::start`] waits for the hook thread to come up.
@@ -136,6 +137,42 @@ impl HookTally {
         self.seen
             .store(self.sent.load(Ordering::Acquire), Ordering::Release);
     }
+}
+
+/// Waits until the hooks have seen every tagged event sent so far, or `within` passes; returns
+/// whether they caught up. Windows passes each injected event through the low-level hooks
+/// before it routes the event to the front window's thread, so an event the hooks have not
+/// seen yet still goes to whichever window is in front when they let it through.
+pub(crate) fn wait_hooks_caught_up(within: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        let caught = [&MOUSE_TALLY, &KEY_TALLY]
+            .iter()
+            .all(|t| t.seen.load(Ordering::Acquire) >= t.sent.load(Ordering::Acquire));
+        if caught {
+            return true;
+        }
+        if started.elapsed() >= within {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until app `pid` has taken in the input in its queue (it waits for more with none
+/// pending), at most `within_ms`.
+pub(crate) fn wait_input_idle(pid: i32, within_ms: u32) {
+    let Ok(pid) = u32::try_from(pid) else { return };
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    if let Ok(process) = unsafe { OpenProcess(access, false, pid) } {
+        let _ = unsafe { WaitForInputIdle(process, within_ms) };
+        let _ = unsafe { CloseHandle(process) };
+    }
+}
+
+/// Tagged key events sent so far by any injector of this process.
+pub(crate) fn keys_sent() -> u64 {
+    KEY_TALLY.sent.load(Ordering::Acquire)
 }
 
 /// Tracks one hook's progress for the watchdog.

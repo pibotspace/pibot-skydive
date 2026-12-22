@@ -50,13 +50,17 @@ mod plat {
         listen_permission_granted, post_permission_granted, request_listen_permission,
         request_post_permission, InputListener, MacInjector as Injector, MacSafetyProbe as Probe,
     };
+    /// Only Windows presses can hand their window the foreground (see the Windows module).
+    pub fn returning_foreground() -> bool {
+        false
+    }
 }
 #[cfg(windows)]
 mod plat {
     pub use skydive_core::input_guard::windows::{
         background_windows, borrow_foreground, listen_permission_granted, post_permission_granted,
-        BackgroundInjector, ClickWatch, InputListener, WinInjector as Injector,
-        WinSafetyProbe as Probe,
+        returning_foreground, BackgroundInjector, ClickWatch, InputListener,
+        WinInjector as Injector, WinSafetyProbe as Probe,
     };
     /// Windows has no prompt for low-level hooks.
     pub fn request_listen_permission() -> bool {
@@ -77,6 +81,10 @@ mod plat {
     /// X11 has no prompt for XInput2 or XTEST.
     pub fn request_listen_permission() -> bool {
         listen_permission_granted()
+    }
+    /// Only Windows presses can hand their window the foreground (see the Windows module).
+    pub fn returning_foreground() -> bool {
+        false
     }
     /// See `request_listen_permission`.
     pub fn request_post_permission() -> bool {
@@ -520,7 +528,9 @@ impl Task for RunBackgroundBatchTask {
                     let (seen, _) = clicks.last();
                     while !done.load(Ordering::Acquire) {
                         let (count, clicked) = clicks.last();
-                        if probe.frontmost_pid() == Some(pid)
+                        // A Windows press handing back the foreground it was given is not
+                        // the person bringing the app forward.
+                        if (probe.frontmost_pid() == Some(pid) && !plat::returning_foreground())
                             || (count != seen && clicked == window)
                         {
                             fuse.trip(TripReason::UserInput);

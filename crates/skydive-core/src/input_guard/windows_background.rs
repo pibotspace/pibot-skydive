@@ -25,6 +25,7 @@
 //! is refused, never pressed, focused or typed into. The target pid must be granted on every
 //! action, and every step checks the background fuse.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,7 +59,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
 };
 
-use super::{absolute, cloaked, frame, mouse, per_monitor_dpi, window_pid};
+use super::{
+    absolute, cloaked, frame, keys_sent, mouse, per_monitor_dpi, wait_hooks_caught_up,
+    wait_input_idle, window_pid,
+};
 use crate::input_guard::background_logic::{
     edit_range, scroll_mark, slider_value, splice, Rect, LINE,
 };
@@ -486,6 +490,18 @@ fn document_of(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement) ->
 /// the field is found again at that point.
 static LAST_FOCUS: std::sync::Mutex<Option<(i32, u32, Point)>> = std::sync::Mutex::new(None);
 
+/// Set while a background press may have given its window the foreground and it is being
+/// handed back (see [`BackgroundInjector::pressing`]).
+static RETURNING_FOREGROUND: AtomicBool = AtomicBool::new(false);
+/// How long a press may take to bring its window forward, for the foreground to be handed back.
+const ACTIVATION_WITHIN: Duration = Duration::from_millis(100);
+
+/// Whether a background press is handing the foreground back right now: the background fuse
+/// must not take its target coming forward then for the person bringing it to the front.
+pub fn returning_foreground() -> bool {
+    RETURNING_FOREGROUND.load(Ordering::Acquire)
+}
+
 /// Background injector for one window of one app; see the module doc.
 pub struct BackgroundInjector {
     pid: i32,
@@ -581,25 +597,44 @@ impl BackgroundInjector {
         }
         for c in &line {
             if let Some(p) = pattern::<IUIAutomationInvokePattern>(c, UIA_InvokePatternId) {
-                return unsafe { p.Invoke() }.map_err(|e| win_err("Invoke", e));
+                return self.pressing(|| unsafe { p.Invoke() }.map_err(|e| win_err("Invoke", e)));
             }
             if let Some(p) = pattern::<IUIAutomationTogglePattern>(c, UIA_TogglePatternId) {
-                return unsafe { p.Toggle() }.map_err(|e| win_err("Toggle", e));
+                return self.pressing(|| unsafe { p.Toggle() }.map_err(|e| win_err("Toggle", e)));
             }
             if let Some(p) =
                 pattern::<IUIAutomationSelectionItemPattern>(c, UIA_SelectionItemPatternId)
             {
-                return unsafe { p.Select() }.map_err(|e| win_err("Select", e));
+                return self.pressing(|| unsafe { p.Select() }.map_err(|e| win_err("Select", e)));
             }
             if let Some(p) =
                 pattern::<IUIAutomationExpandCollapsePattern>(c, UIA_ExpandCollapsePatternId)
             {
-                return unsafe { p.Expand() }.map_err(|e| win_err("Expand", e));
+                return self.pressing(|| unsafe { p.Expand() }.map_err(|e| win_err("Expand", e)));
             }
         }
         Err(Error::NeedsForeground(
             "no control to press there".to_string(),
         ))
+    }
+
+    /// Runs one pattern press, and gives the foreground back if the press took it: a provider
+    /// may activate its window when pressed through UI Automation (a WinForms button did,
+    /// measured), which left the app over the person's window and tripped the next batch's
+    /// fuse as if they had brought it forward.
+    fn pressing(&self, press: impl FnOnce() -> Result<()>) -> Result<()> {
+        let before = unsafe { GetForegroundWindow() };
+        if before.is_invalid() || window_pid(before) == Some(self.pid) {
+            return press();
+        }
+        RETURNING_FOREGROUND.store(true, Ordering::Release);
+        let out = press();
+        let ours = || window_pid(unsafe { GetForegroundWindow() }) == Some(self.pid);
+        if out.is_ok() && wait_within(ACTIVATION_WITHIN, ours) {
+            let _ = bring_forward(before, &|| false);
+        }
+        RETURNING_FOREGROUND.store(false, Ordering::Release);
+        out
     }
 
     /// A context menu is a popup that takes the foreground on Windows (a Win32 popup menu needs
@@ -1149,6 +1184,18 @@ const TRY_WITHIN: Duration = Duration::from_millis(150);
 const SWITCH_POLL: Duration = Duration::from_millis(10);
 /// Pause once the target is in front, for its focus to settle before input.
 const SETTLE: Duration = Duration::from_millis(60);
+/// How long the step's input may take to clear the hooks, and then to be taken in by the
+/// target, before the foreground goes back.
+const DELIVER_WITHIN: Duration = Duration::from_millis(1000);
+const IDLE_WITHIN: u32 = 500;
+/// And after keys, time for the target to take them in: Notepad (XAML) takes typed text in
+/// well after the keys reach it and reports itself idle before it has, then drops what is
+/// left when it loses the foreground (the last 1 to 7 characters of 13 now and then without
+/// this). Its backlog grows with the text, and with a loaded machine, where the step itself
+/// takes longer too: the wait follows both.
+const KEYS_SETTLE: Duration = Duration::from_millis(100);
+const KEYS_SETTLE_PER_EVENT: Duration = Duration::from_millis(6);
+const KEYS_SETTLE_MAX: Duration = Duration::from_millis(1000);
 
 fn ms(d: Duration) -> u64 {
     d.as_millis().min(u128::from(u64::MAX)) as u64
@@ -1277,6 +1324,7 @@ pub fn borrow_foreground<R>(
     let activate_ms = ms(started.elapsed());
 
     let stepped = Instant::now();
+    let keys_before = keys_sent();
     let out = step();
     let step_ms = ms(stepped.elapsed());
 
@@ -1285,6 +1333,21 @@ pub fn borrow_foreground<R>(
         fuse.state(),
         FuseState::Tripped(crate::input_guard::TripReason::UserInput)
     );
+    if !took_over {
+        // SendInput returns once the events are queued, not delivered: what has not cleared
+        // the hooks yet goes to the window in front when it does. Giving the foreground back
+        // at once sent the last characters of a borrowed `type` (7 of 13 on Notepad, measured)
+        // to the person's window.
+        if wait_hooks_caught_up(DELIVER_WITHIN) {
+            wait_input_idle(pid, IDLE_WITHIN);
+            let keys = u32::try_from(keys_sent().saturating_sub(keys_before)).unwrap_or(u32::MAX);
+            if keys > 0 {
+                let settle = (KEYS_SETTLE + KEYS_SETTLE_PER_EVENT * keys)
+                    .max(KEYS_SETTLE + stepped.elapsed());
+                thread::sleep(settle.min(KEYS_SETTLE_MAX));
+            }
+        }
+    }
     let mut restored = false;
     if !took_over {
         let back = if front_window.is_invalid() || front_window == target {
