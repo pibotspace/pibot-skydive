@@ -112,7 +112,7 @@ not using, without changing the front app or moving the pointer.
 |---|---|---|
 | macOS | Accessibility on the window's own elements: press, show menu, increment / decrement, scroll to visible, focus, value writes | Synthetic mouse events never reach a background window. Shortcuts and menu commands need the foreground; apps that expose no elements (such as VS Code's editor) have no background path |
 | Windows | UI Automation patterns (Invoke, Toggle, Select, Expand, RangeValue, Scroll, Value); `EM_REPLACESEL` for RichEdit editors | Chromium-based apps come to the front on UIA actions, so in them only presses run in the background; context menus always need the foreground |
-| Linux | AT-SPI actions, Value, `Component.ScrollTo`, EditableText with read-back | Firefox web pages accept no background text edits; the read-back detects it |
+| Linux | AT-SPI actions, Value, `Component.ScrollTo`, EditableText with read-back | Firefox web pages accept no accessibility text edits; the read-back detects it, and the text then goes as key events to that window alone. The first character has to show up in the field before the rest is sent |
 
 - A step that can't be done in the background reports `needs foreground` before any input is
   sent. The host can then call `runBorrowedBatch`.
@@ -143,8 +143,10 @@ not using, without changing the front app or moving the pointer.
   target window's IME off for the batch and back on afterwards. Characters are sent one
   `SendInput` call each, because modern Notepad drops or reorders faster input.
 - **Linux:** characters missing from the keyboard layout are mapped onto spare keycodes in
-  batches of up to 32, and the map is restored afterwards. Modifiers are always released, even on
-  errors.
+  batches of up to 32, and the map is restored afterwards. Only keycodes that are empty at that
+  moment are used, and a keycode that someone else has set since is left alone. Borrowed keycodes
+  are listed in a property on the root window, so that the next start empties those of a process
+  that was killed while typing. Modifiers are always released, even on errors.
 
 ## Capture
 

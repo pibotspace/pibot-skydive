@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, Keycode, Keysym, Window};
+use x11rb::protocol::xproto::{
+    self, Atom, AtomEnum, ConnectionExt as _, EventMask, KeyButMask, KeyPressEvent, Keycode,
+    Keysym, Window,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -424,6 +427,96 @@ const MAX_SPARES: usize = 32;
 /// the keys that use it and before it changes back.
 const MAPPING_SETTLE: Duration = Duration::from_millis(20);
 
+/// Property on the root window that lists the borrowed keycodes as (process, keycode, keysym).
+/// The server keeps a changed mapping after the client is gone, so a process that was killed while
+/// it typed leaves its characters on keys the next one would take for part of the layout.
+const BORROWED: &[u8] = b"_SKYDIVE_BORROWED_KEYS";
+
+fn borrowed_atom(conn: &RustConnection) -> Option<Atom> {
+    Some(conn.intern_atom(false, BORROWED).ok()?.reply().ok()?.atom)
+}
+
+fn borrowed_list(conn: &RustConnection, root: Window, atom: Atom) -> Vec<[u32; 3]> {
+    conn.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4096)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|p| p.value32().map(Iterator::collect::<Vec<u32>>))
+        .map(|v| v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+        .unwrap_or_default()
+}
+
+fn write_borrowed(conn: &RustConnection, root: Window, atom: Atom, list: &[[u32; 3]]) {
+    use x11rb::wrapper::ConnectionExt as _;
+    if list.is_empty() {
+        let _ = conn.delete_property(root, atom);
+    } else {
+        let _ = conn.change_property32(
+            xproto::PropMode::REPLACE,
+            root,
+            atom,
+            AtomEnum::CARDINAL,
+            &list.concat(),
+        );
+    }
+}
+
+/// Whether a key holds `sym` and nothing else.
+fn only_borrowed(syms: &[Keysym], sym: Keysym) -> bool {
+    sym != 0 && syms.contains(&sym) && syms.iter().all(|s| *s == 0 || *s == sym)
+}
+
+/// The server answers no one else until the guard is dropped, so that a key found empty is still
+/// empty when it is mapped, and a list read is still the list when it is written.
+struct Grab<'a>(&'a RustConnection);
+
+impl<'a> Grab<'a> {
+    fn new(conn: &'a RustConnection) -> Self {
+        let _ = conn.grab_server();
+        Self(conn)
+    }
+}
+
+impl Drop for Grab<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.ungrab_server();
+        let _ = self.0.sync();
+    }
+}
+
+/// Empties a key that still holds just `sym`. Any other key was set by someone else since.
+fn empty_key(conn: &RustConnection, code: Keycode, sym: Keysym) -> Result<()> {
+    let map = conn
+        .get_keyboard_mapping(code, 1)
+        .map_err(|e| Error::InjectionFailed(x_err("GetKeyboardMapping", e)))?
+        .reply()
+        .map_err(|e| Error::InjectionFailed(x_err("GetKeyboardMapping", e)))?;
+    if only_borrowed(&map.keysyms, sym) {
+        conn.change_keyboard_mapping(1, code, 2, &[0, 0])
+            .map_err(|e| Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)))?;
+    }
+    Ok(())
+}
+
+/// Gives back what a process that no longer runs had borrowed.
+fn return_leftovers(conn: &RustConnection, root: Window) {
+    let Some(atom) = borrowed_atom(conn) else {
+        return;
+    };
+    let _grab = Grab::new(conn);
+    let (gone, live): (Vec<_>, Vec<_>) = borrowed_list(conn, root, atom)
+        .into_iter()
+        .partition(|[pid, ..]| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+    for [_, code, sym] in &gone {
+        let Ok(code) = Keycode::try_from(*code) else {
+            continue;
+        };
+        let _ = empty_key(conn, code, *sym);
+    }
+    if !gone.is_empty() {
+        write_borrowed(conn, root, atom, &live);
+    }
+}
+
 impl Keyboard {
     fn load(conn: &RustConnection) -> std::result::Result<Self, String> {
         let setup = conn.setup();
@@ -474,6 +567,8 @@ pub struct LinuxInjector {
     fuse: Fuse,
     pacing: Pacing,
     x: Option<Xconn>,
+    /// Keys go straight to this window instead of through XTEST.
+    to: Option<Window>,
 }
 
 impl std::fmt::Debug for LinuxInjector {
@@ -509,7 +604,55 @@ impl LinuxInjector {
             fuse,
             pacing,
             x: None,
+            to: None,
         }
+    }
+
+    /// An injector whose keys are events sent to `window` alone: the keyboard focus of the
+    /// screen and the person's own keys are not involved. Pointer actions are not affected.
+    pub(super) fn to_window(fuse: Fuse, window: Window) -> Self {
+        Self {
+            to: Some(window),
+            ..Self::new(fuse)
+        }
+    }
+
+    /// One key press and release sent to `window`.
+    fn send_key(&mut self, window: Window, code: Keycode, shift: bool) -> Result<()> {
+        let between = self.pacing.between_events;
+        let xc = self.x()?;
+        for (kind, mask) in [
+            (KEY_PRESS, EventMask::KEY_PRESS),
+            (KEY_RELEASE, EventMask::KEY_RELEASE),
+        ] {
+            let event = KeyPressEvent {
+                response_type: kind,
+                detail: code,
+                sequence: 0,
+                time: x11rb::CURRENT_TIME,
+                root: xc.root,
+                event: window,
+                child: x11rb::NONE,
+                root_x: 1,
+                root_y: 1,
+                event_x: 1,
+                event_y: 1,
+                state: if shift {
+                    KeyButMask::SHIFT
+                } else {
+                    KeyButMask::default()
+                },
+                same_screen: true,
+            };
+            xc.conn
+                .send_event(true, window, mask, event)
+                .map_err(|e| Error::InjectionFailed(x_err("SendEvent", e)))?;
+            xc.conn
+                .flush()
+                .map_err(|e| Error::InjectionFailed(x_err("flush", e)))?;
+            thread::sleep(between);
+        }
+        Ok(())
     }
 
     fn tripped(&self) -> bool {
@@ -521,6 +664,7 @@ impl LinuxInjector {
             let (conn, screen) = x11rb::connect(None)
                 .map_err(|e| Error::InjectionFailed(x_err("connect to X", e)))?;
             let root = conn.setup().roots[screen].root;
+            return_leftovers(&conn, root);
             let keyboard = Keyboard::load(&conn).map_err(Error::InjectionFailed)?;
             self.x = Some(Xconn {
                 conn,
@@ -626,13 +770,21 @@ impl LinuxInjector {
             None => {
                 let codes = self.borrow_spares(&[sym])?;
                 let pressed = self.press_code(codes[0], false, held);
-                self.return_spares(&codes)?;
+                self.return_spares(&codes, &[sym])?;
                 pressed
             }
         }
     }
 
     fn press_code(&mut self, code: Keycode, shift: bool, held: &[Keysym]) -> Result<()> {
+        if let Some(window) = self.to {
+            if !held.is_empty() {
+                return Err(Error::NeedsForeground(
+                    "shortcuts cannot be sent to a window".to_string(),
+                ));
+            }
+            return self.send_key(window, code, shift);
+        }
         let mut mods: Vec<Keycode> = Vec::new();
         for m in held {
             let (code, _) = self
@@ -653,40 +805,81 @@ impl LinuxInjector {
     /// instead of twice per character (CJK text went at 19 characters a second).
     fn borrow_spares(&mut self, syms: &[Keysym]) -> Result<Vec<Keycode>> {
         let xc = self.x()?;
-        if syms.len() > xc.keyboard.spares.len() {
+        let (conn, root) = (&xc.conn, xc.root);
+        let atom = borrowed_atom(conn);
+        let grab = Grab::new(conn);
+        // Read now: another program may be holding keys that were empty at the start.
+        let free = Keyboard::load(conn).map_err(Error::InjectionFailed)?.spares;
+        if syms.len() > free.len() {
             return Err(Error::InjectionFailed(
                 "no spare keycode for a character outside the layout".into(),
             ));
         }
-        let codes: Vec<Keycode> = xc.keyboard.spares[..syms.len()].to_vec();
-        for (code, sym) in codes.iter().zip(syms) {
-            xc.conn
-                .change_keyboard_mapping(1, *code, 2, &[*sym, *sym])
-                .map_err(|e| Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)))?;
+        let codes: Vec<Keycode> = free[..syms.len()].to_vec();
+        // Listed before the first key changes: a process killed in between leaves a trace.
+        if let Some(atom) = atom {
+            let mut list = borrowed_list(conn, root, atom);
+            let own = std::process::id();
+            list.extend(
+                codes
+                    .iter()
+                    .zip(syms)
+                    .map(|(code, sym)| [own, u32::from(*code), *sym]),
+            );
+            write_borrowed(conn, root, atom, &list);
         }
-        xc.conn
-            .sync()
-            .map_err(|e| Error::InjectionFailed(x_err("sync", e)))?;
+        let mut mapped = Ok(());
+        for (code, sym) in codes.iter().zip(syms) {
+            if let Err(e) = conn.change_keyboard_mapping(1, *code, 2, &[*sym, *sym]) {
+                mapped = Err(Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)));
+                break;
+            }
+        }
+        drop(grab);
+        let mapped = mapped.and_then(|()| {
+            conn.sync()
+                .map_err(|e| Error::InjectionFailed(x_err("sync", e)))
+        });
+        if let Err(error) = mapped {
+            // Some may be mapped already.
+            let _ = self.return_spares(&codes, syms);
+            return Err(error);
+        }
         thread::sleep(MAPPING_SETTLE);
         Ok(codes)
     }
 
-    fn return_spares(&mut self, codes: &[Keycode]) -> Result<()> {
+    /// Empties the borrowed keycodes again, each only while it still holds our character. An error
+    /// on one does not keep the others mapped.
+    fn return_spares(&mut self, codes: &[Keycode], syms: &[Keysym]) -> Result<()> {
         let xc = self.x()?;
-        xc.conn
+        let (conn, root) = (&xc.conn, xc.root);
+        let mut result = conn
             .sync()
-            .map_err(|e| Error::InjectionFailed(x_err("sync", e)))?;
+            .map_err(|e| Error::InjectionFailed(x_err("sync", e)));
         // The client must have handled the keys before the mapping changes back.
         thread::sleep(MAPPING_SETTLE);
-        for code in codes {
-            xc.conn
-                .change_keyboard_mapping(1, *code, 2, &[0, 0])
-                .map_err(|e| Error::InjectionFailed(x_err("ChangeKeyboardMapping", e)))?;
+        let atom = borrowed_atom(conn);
+        let _grab = Grab::new(conn);
+        for (code, sym) in codes.iter().zip(syms) {
+            result = result.and(empty_key(conn, *code, *sym));
         }
-        xc.conn
-            .flush()
-            .map_err(|e| Error::InjectionFailed(x_err("flush", e)))?;
-        Ok(())
+        result = result.and(
+            conn.sync()
+                .map_err(|e| Error::InjectionFailed(x_err("sync", e))),
+        );
+        // Off the list only once they are back; otherwise the next start looks after them.
+        if result.is_ok() {
+            if let Some(atom) = atom {
+                let own = std::process::id();
+                let mut list = borrowed_list(conn, root, atom);
+                list.retain(|[pid, code, _]| {
+                    *pid != own || !codes.iter().any(|c| u32::from(*c) == *code)
+                });
+                write_borrowed(conn, root, atom, &list);
+            }
+        }
+        result
     }
 
     fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
@@ -728,7 +921,7 @@ impl LinuxInjector {
             };
             let typed = self.type_run(&syms[start..end], &missing, &borrowed);
             if !borrowed.is_empty() {
-                self.return_spares(&borrowed)?;
+                self.return_spares(&borrowed, &missing)?;
             }
             if !typed? {
                 return Ok(());
@@ -1174,6 +1367,17 @@ mod tests {
         assert_eq!(key_sym("测"), Some(0x0100_6d4b));
         assert_eq!(key_sym("ab"), None);
         assert_eq!(char_sym('😀'), 0x0101_f600);
+    }
+
+    #[test]
+    fn a_borrowed_key_is_emptied_only_while_it_holds_our_character() {
+        assert!(only_borrowed(&[0x0100_6d4b, 0x0100_6d4b], 0x0100_6d4b));
+        assert!(only_borrowed(&[0x0100_6d4b, 0, 0, 0], 0x0100_6d4b));
+        // Given back already, or set by someone else since.
+        assert!(!only_borrowed(&[0, 0], 0x0100_6d4b));
+        assert!(!only_borrowed(&[0x0100_6d4b, 0x61], 0x0100_6d4b));
+        assert!(!only_borrowed(&[0x61, 0x41], 0x0100_6d4b));
+        assert!(!only_borrowed(&[0, 0], 0));
     }
 
     #[test]

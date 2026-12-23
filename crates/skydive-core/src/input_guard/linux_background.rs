@@ -14,7 +14,9 @@
 //! - Typed text goes into the remembered field through EditableText at its selection or caret,
 //!   and is read back; Backspace and Delete delete through it. A field that keeps its text
 //!   (a background Firefox page answers the edit with success and changes nothing) gets the
-//!   whole new text once; if it still has its old text the step needs the foreground.
+//!   whole new text once, then the same text as key events sent to its window alone: the first
+//!   character must show up in the field before the rest goes out. If it still has its old text
+//!   the step needs the foreground.
 //! - A browser's other tabs keep their documents in the tree under the same area: documents
 //!   that are not showing are skipped when looking for what is at a point.
 //!
@@ -90,6 +92,15 @@ const ACTIONS_RETRIES: usize = 3;
 const ACTIONS_SETTLE: Duration = Duration::from_millis(100);
 /// How long an effect may take to show.
 const VERIFY_WITHIN: Duration = Duration::from_millis(500);
+/// How long the first key sent to a window may take to show up in its field. Longer than the other
+/// waits: one that comes after the step was given up would stand there beside the next attempt's.
+const FIRST_KEY_WITHIN: Duration = Duration::from_millis(1500);
+/// The longest wait for sent keys, for a field that changes all the time by itself.
+const KEYS_WITHIN: Duration = Duration::from_secs(5);
+/// The text went in, but the field holds something else than expected.
+const MISSING_TEXT: &str = "the field does not show the text";
+/// The text went in, but the field cannot be read.
+const UNREADABLE_TEXT: &str = "the field cannot be read";
 const VERIFY_POLL: Duration = Duration::from_millis(15);
 
 fn atspi_err(what: &str, e: zbus::Error) -> Error {
@@ -445,6 +456,17 @@ impl Tree {
             .map_or(length, |c| c as usize);
         (caret.min(length), 0)
     }
+}
+
+/// Whether `now` is `before` with `typed` added somewhere, and nothing else changed.
+fn one_more(before: &[char], now: Option<&str>, typed: &str) -> bool {
+    let now: Vec<char> = now.unwrap_or_default().chars().collect();
+    let Some(c) = typed.chars().next() else {
+        return false;
+    };
+    now.len() == before.len() + 1
+        && (0..now.len())
+            .any(|i| now[i] == c && now[..i] == before[..i] && now[i + 1..] == before[i..])
 }
 
 /// One window of a background app, as [`background_windows`] reports it.
@@ -863,6 +885,7 @@ impl BackgroundInjector {
         let mut want: String = chars[..start].iter().collect();
         want.push_str(insert);
         want.extend(&chars[start + n..]);
+        let sent = want.replace("\r\n", "\n");
         let reads = |t: &Tree| -> Option<String> {
             let started = Instant::now();
             loop {
@@ -882,16 +905,111 @@ impl BackgroundInjector {
                     .call(&field, EDITABLE_TEXT, "SetTextContents", &(want.as_str(),));
             now = reads(t);
         }
+        if now.as_deref() == Some(value.as_str()) && n == 0 && !self.tripped() {
+            now = self.send_text(&field, insert, &chars, start)?;
+            // The person took over: the batch reports that, whatever is in the field by now.
+            if self.tripped() {
+                return Ok(());
+            }
+        }
         match now {
-            Some(got) if got == want => Ok(()),
+            Some(got) if got == want || got == sent => Ok(()),
             // Still the text it had: nothing happened, so a borrowed step can do it.
             Some(got) if got == value => Err(Error::NeedsForeground(
                 "the field takes no text while its window is in the background".to_string(),
             )),
-            _ => Err(Error::InjectionFailed(
-                "the field did not take the text".to_string(),
+            // Deleting has nothing that could stand there twice.
+            _ if insert.is_empty() => Err(Error::InjectionFailed(
+                "the field did not take the change".to_string(),
             )),
+            Some(_) => Err(Error::Unconfirmed(MISSING_TEXT)),
+            None => Err(Error::Unconfirmed(UNREADABLE_TEXT)),
         }
+    }
+
+    /// Types `insert` at `start` of a field that holds `chars`, as key events sent to its window
+    /// (Firefox takes these in the background, and no accessibility edit at all; measured).
+    /// Returns what the field holds afterwards. The first character goes alone and has to show
+    /// up in this field: keys that end up anywhere else stop there.
+    fn send_text(
+        &mut self,
+        field: &Element,
+        insert: &str,
+        chars: &[char],
+        start: usize,
+    ) -> Result<Option<String>> {
+        let insert = insert.replace("\r\n", "\n");
+        let multi_line = has_state(&self.tree().states(field), STATE_MULTI_LINE);
+        // Return in a one-line field may submit its form, and Tab leaves the field.
+        if insert.is_empty()
+            || insert
+                .chars()
+                .any(|c| c.is_control() && !(c == '\n' && multi_line))
+        {
+            return Ok(self.tree().text(field));
+        }
+        self.focusing(field);
+        // Taking the focus puts the caret at the start of the field, whatever it was before.
+        let _: zbus::Result<bool> =
+            self.tree()
+                .bus
+                .call(field, TEXT, "SetCaretOffset", &(start as i32,));
+        let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
+        let first = insert.chars().next().map_or(0, char::len_utf8);
+        let mut now = None;
+        for (part, upto) in [(&insert[..first], first), (&insert[first..], insert.len())] {
+            if part.is_empty() {
+                continue;
+            }
+            if self.tripped() {
+                break;
+            }
+            let sent = keys.inject(&Action::TypeText(part.to_string()));
+            if upto != first && sent.is_err() {
+                // Some of it stands in the field: typed again, it would be there twice.
+                return Err(Error::Unconfirmed(MISSING_TEXT));
+            }
+            sent?;
+            let mut want: String = chars[..start].iter().collect();
+            want.push_str(&insert[..upto]);
+            want.extend(&chars[start..]);
+            // A busy app shows the keys late: the wait starts anew whenever the field changes.
+            let patience = if upto == first {
+                FIRST_KEY_WITHIN
+            } else {
+                VERIFY_WITHIN
+            };
+            let begun = Instant::now();
+            let mut since = begun;
+            loop {
+                let read = self.tree().text(field);
+                if read != now {
+                    since = Instant::now();
+                    now = read;
+                }
+                if now.as_deref() == Some(want.as_str()) {
+                    break;
+                }
+                if self.tripped() {
+                    return Ok(now);
+                }
+                if since.elapsed() > patience || begun.elapsed() > KEYS_WITHIN {
+                    // One character at another place in the field: taken back, so that nothing
+                    // is left behind and the step can still be done in the foreground.
+                    if upto == first && !chars.is_empty() && one_more(chars, now.as_deref(), part) {
+                        keys.inject(&Action::Key {
+                            key: "Backspace".to_string(),
+                            modifiers: Modifiers::default(),
+                        })?;
+                        thread::sleep(VERIFY_WITHIN);
+                        now = self.tree().text(field);
+                    }
+                    return Ok(now);
+                }
+                thread::sleep(VERIFY_POLL);
+            }
+        }
+        Ok(now)
     }
 
     fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
