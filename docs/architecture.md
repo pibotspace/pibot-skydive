@@ -10,7 +10,7 @@ sent, acts on windows in the background, and streams only the windows the person
 
 ```
 Pi Bot (Electron)
-  ├── accessibility layer (@trycua/cua-driver)  ──▶ trees, element actions, menus
+  ├── accessibility layer  ──▶ trees, element actions, menus
   └── skydive.node in a UtilityProcess
         ├── input_guard   listener, arbiter, fuse, injectors, safety probes, background batches
         ├── capture       per-platform streams, frame diff, latest frame

@@ -4,12 +4,14 @@
 #   scripts/check-apps-vm.sh linux   [targets...]   default targets: firefox texteditor
 # Builds only the release module for the VM, then runs the matrix in the logged-in desktop
 # session. Needs the VM running and logged in; start and stop it yourself, one VM at a time.
+# It takes over the VM's desktop: SKYDIVE_THROWAWAY_VM must be the VM's own host name, or it refuses.
 # Keep hands off the VM's window while it runs: real input trips the guard (by design).
 # Env: SKYDIVE_WIN_TARGET (default aarch64-pc-windows-msvc), SKYDIVE_LINUX_TARGET (default
 # aarch64-unknown-linux-gnu), SKYDIVE_WIN_VM, SKYDIVE_LINUX_VM.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 os="${1:?windows or linux}"; shift
+: "${SKYDIVE_THROWAWAY_VM:?set it to the host name of the VM, which must be a throwaway test machine}"
 step() { printf '\n==> %s\n' "$*"; }
 
 case "$os" in

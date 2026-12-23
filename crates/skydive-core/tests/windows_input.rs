@@ -1,9 +1,10 @@
 //! Windows low-level hooks, tagged SendInput and the
 //! safety probe, on a real desktop session. Run inside the interactive session of the VM:
 //! `windows_input-*.exe --include-ignored --test-threads=1 --nocapture`.
+//! Every window these tests click or type text into is one they open themselves: they start,
+//! close and read no other app. Only taps of Shift and F24 go to whatever is in front.
 #![cfg(windows)]
 
-use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,8 +108,8 @@ fn tagged_input_is_ours_and_untagged_input_trips_fast() {
 }
 
 /// A tagged Shift press makes this process the last one to send input, which lifts the
-/// foreground lock for `SetForegroundWindow`. (Alt would put Notepad into access-key mode,
-/// turning the next Ctrl+C into a typed "c".)
+/// foreground lock for `SetForegroundWindow`. (Alt would put a window with a menu into
+/// access-key mode, turning the next Ctrl+C into a typed "c".)
 fn give_focus(window: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     let key = |up: bool| INPUT {
@@ -137,77 +138,56 @@ fn give_focus(window: HWND) {
     thread::sleep(Duration::from_millis(500));
 }
 
-fn foreground_class() -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
 #[test]
 #[ignore = "needs an interactive desktop session"]
-fn injected_typing_and_shortcuts_reach_notepad() {
+fn injected_typing_and_shortcuts_reach_an_editor() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     per_monitor_dpi();
-    // A Notepad left over from an earlier run, or the session it saved, would come back as
-    // extra windows and tabs and take the keys meant for ours.
-    let _ = Command::new("taskkill")
-        .args(["/IM", "notepad.exe", "/F"])
-        .output();
-    forget_notepad_session();
-    // A file of our own: Notepad restores unsaved tabs of a killed instance, and opening a
-    // file makes its new tab the active one.
-    let file = std::env::temp_dir().join("skydive-t14.txt");
-    std::fs::write(&file, "").unwrap();
-    let mut notepad = Command::new("notepad.exe")
-        .arg(&file)
-        .spawn()
-        .expect("start notepad");
-    // Typing before Notepad is in front would go to whatever window is.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let notepad_window = loop {
-        if foreground_class() == "Notepad" {
-            break unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        }
-        assert!(Instant::now() < deadline, "Notepad never came to the front");
-        thread::sleep(Duration::from_millis(200));
-    };
-    // Notepad (a XAML app) takes the foreground before its editor accepts keys, more so on a
-    // cold start after being killed.
-    thread::sleep(Duration::from_millis(2000));
+    // RichEdit is the control Notepad's editor is made of; the window is this test's own.
+    let window = TestWindow::editor();
+    let editor = window.hwnd();
+    give_focus(editor);
 
     let fuse = Fuse::new();
     let listener = InputListener::start(Arbiter::new(fuse.clone())).expect("hooks install");
     let probe = WinSafetyProbe::new([]);
-    let front = probe.frontmost_pid();
-    assert!(front.is_some(), "a foreground window exists");
-    assert!(
-        !probe.secure_input_active(),
-        "Notepad's editor is no password field"
-    );
 
     let ctrl = Modifiers {
         control: true,
         ..Modifiers::default()
     };
     let text = "skydive 测试 😀\nline2";
-    // A console window the test harness opens can take the focus after Notepad appeared:
-    // bring Notepad back, then click its editor (the middle of the window) so the keys land
-    // there and not on the tab bar.
-    give_focus(notepad_window);
-    assert_eq!(foreground_class(), "Notepad");
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(notepad_window, &mut rect) }.unwrap();
-    let editor = Point {
-        x: f64::from(rect.left + rect.right) / 2.0,
-        y: f64::from(rect.top + rect.bottom) / 2.0,
-    };
-    let actions = vec![
+    // The click gives the editor the keyboard focus. It and the keys go to the window that is
+    // there: send none unless that is ours.
+    let focus = [
         Action::Click {
-            at: editor,
+            at: window.centre(),
             button: MouseButton::Left,
             count: 1,
         },
         Action::Wait(Duration::from_millis(300)),
+    ];
+    assert_eq!(
+        probe.window_owner_at(window.centre()),
+        Some(std::process::id() as i32),
+        "our editor is under the click"
+    );
+    let report = run_batch(&fuse, &mut WinInjector::new(fuse.clone()), &focus);
+    assert!(
+        matches!(report.outcome, BatchOutcome::Completed),
+        "{report:?}"
+    );
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        editor,
+        "our editor is in front"
+    );
+    assert!(
+        !probe.secure_input_active(),
+        "a text editor is no password field"
+    );
+
+    let actions = [
         // Ctrl+A must select the draft so the text replaces it: one check for both.
         Action::TypeText("draft".into()),
         Action::Key {
@@ -219,8 +199,14 @@ fn injected_typing_and_shortcuts_reach_notepad() {
     ];
     // A Chinese user's IME is in native mode; it must neither scramble the keys nor stay
     // switched off afterwards (no-op on a machine without such an IME).
-    let native = set_ime_native(notepad_window);
+    let mode = ime_conversion(editor);
+    let native = set_ime_native(editor);
     let report = run_batch(&fuse, &mut WinInjector::new(fuse.clone()), &actions);
+    let after = ime_conversion(editor);
+    // The mode can be shared by every window: leave it as it was, before any check can fail.
+    if let Some(mode) = mode {
+        set_ime_conversion(editor, mode);
+    }
     assert!(
         matches!(report.outcome, BatchOutcome::Completed),
         "{report:?}"
@@ -229,66 +215,109 @@ fn injected_typing_and_shortcuts_reach_notepad() {
     assert!(listener.self_injected_seen() > 20);
     if native {
         assert_eq!(
-            ime_conversion(notepad_window).map(|m| m & 1),
+            after.map(|m| m & 1),
             Some(1),
             "the IME is back in native mode"
         );
     }
     listener.stop();
 
-    // Read the editor itself, not the clipboard: Parallels syncs the guest clipboard with the
-    // host's and made a Ctrl+C check flaky. Notepad stores line breaks as CRLF and its editor
-    // may report a final paragraph break.
-    // Notepad handles input asynchronously: give it a moment to catch up.
+    // Read the editor itself, not the clipboard, which belongs to the person. RichEdit gives
+    // line breaks as CRLF and may report a final paragraph break. Give it a moment to catch up.
     let normal = |t: String| t.replace("\r\n", "\n").trim_end_matches('\n').to_string();
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut held = normal(editor_text(notepad_window).expect("Notepad's edit control"));
+    let mut held = normal(window_text(editor));
     while held != text && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(100));
-        held = normal(editor_text(notepad_window).unwrap_or_default());
+        held = normal(window_text(editor));
     }
     assert_eq!(held, text);
-
-    let _ = notepad.kill();
-    let _ = notepad.wait();
-    let _ = Command::new("taskkill")
-        .args(["/IM", "notepad.exe", "/F"])
-        .output();
 }
 
-/// A top-level password edit box on its own thread with a message loop.
-fn password_window() -> (u32, isize, thread::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || unsafe {
-        per_monitor_dpi();
-        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0020); // ES_PASSWORD
-                                                                             // Topmost: a window created by a background process may open behind the foreground one.
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0x0000_0008), // WS_EX_TOPMOST
-            w!("EDIT"),
-            w!(""),
-            style,
-            200,
-            200,
-            400,
-            120,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("create password box");
-        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        tx.send((tid, hwnd.0 as isize)).unwrap();
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+/// A top-level edit control on its own thread with a message loop; dropping it closes it.
+struct TestWindow {
+    hwnd: isize,
+    thread_id: u32,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestWindow {
+    /// A one-line password box.
+    fn password() -> Self {
+        Self::open("EDIT", 0x0020, 120) // ES_PASSWORD
+    }
+
+    /// An empty multi-line RichEdit.
+    fn editor() -> Self {
+        // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
+        Self::open("RICHEDIT50W", 0x0004 | 0x0040 | 0x1000, 300)
+    }
+
+    fn open(class: &'static str, style: u32, height: i32) -> Self {
+        use windows::core::HSTRING;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || unsafe {
+            per_monitor_dpi();
+            // Registers the RichEdit class.
+            LoadLibraryW(w!("Msftedit.dll")).expect("load Msftedit.dll");
+            // Topmost: a window created by a background process may open behind the
+            // foreground one.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0x0000_0008), // WS_EX_TOPMOST
+                &HSTRING::from(class),
+                w!(""),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(style),
+                200,
+                200,
+                400,
+                height,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create the test window");
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            tx.send((tid, hwnd.0 as isize)).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let (thread_id, hwnd) = rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        Self {
+            hwnd,
+            thread_id,
+            handle: Some(handle),
         }
-        let _ = DestroyWindow(hwnd);
-    });
-    let (tid, hwnd) = rx.recv().unwrap();
-    (tid, hwnd, handle)
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as _)
+    }
+
+    /// A point in the text area: the window's middle, a little lower for its title bar.
+    fn centre(&self) -> Point {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd(), &mut rect) }.unwrap();
+        Point {
+            x: f64::from(rect.left + rect.right) / 2.0,
+            y: f64::from(rect.top + rect.bottom) / 2.0 + 10.0,
+        }
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[test]
@@ -296,14 +325,8 @@ fn password_window() -> (u32, isize, thread::JoinHandle<()>) {
 fn probe_sees_the_password_box_and_who_owns_a_point() {
     // The probe and injector work in physical pixels; so must the rectangle we read.
     per_monitor_dpi();
-    let (tid, hwnd, handle) = password_window();
-    thread::sleep(Duration::from_millis(500));
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.unwrap();
-    let center = Point {
-        x: f64::from(rect.left + rect.right) / 2.0,
-        y: f64::from(rect.top + rect.bottom) / 2.0 + 10.0,
-    };
+    let window = TestWindow::password();
+    let center = window.centre();
 
     let probe = WinSafetyProbe::new([]);
     assert_eq!(
@@ -341,9 +364,6 @@ fn probe_sees_the_password_box_and_who_owns_a_point() {
         probe.secure_input_active(),
         "focused ES_PASSWORD edit is a password field"
     );
-
-    unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
-    handle.join().unwrap();
 }
 
 /// The conversion mode of `window`'s IME, if it has one that is open.
@@ -359,66 +379,34 @@ fn ime_conversion(window: HWND) -> Option<usize> {
         .then(|| unsafe { SendMessageW(ime, WM_IME_CONTROL, Some(WPARAM(1)), None) }.0 as usize)
 }
 
-/// Puts `window`'s IME in native mode (Chinese for Pinyin); false when it has no open IME.
-fn set_ime_native(window: HWND) -> bool {
+/// Sets the conversion mode of `window`'s IME.
+fn set_ime_conversion(window: HWND, mode: usize) {
     use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_IME_CONTROL};
-    let Some(mode) = ime_conversion(window) else {
-        return false;
-    };
     let ime = unsafe { ImmGetDefaultIMEWnd(window) };
     unsafe {
         SendMessageW(
             ime,
             WM_IME_CONTROL,
             Some(WPARAM(2)),
-            Some(LPARAM((mode | 1) as isize)),
+            Some(LPARAM(mode as isize)),
         )
     };
+}
+
+/// Puts `window`'s IME in native mode (Chinese for Pinyin); false when it has no open IME.
+fn set_ime_native(window: HWND) -> bool {
+    let Some(mode) = ime_conversion(window) else {
+        return false;
+    };
+    set_ime_conversion(window, mode | 1);
     thread::sleep(Duration::from_millis(100));
     ime_conversion(window).is_some_and(|m| m & 1 == 1)
 }
 
-/// Deletes the tabs and windows Notepad restores on start (it saves unsaved tabs of a killed
-/// instance). Notepad must not be running.
-fn forget_notepad_session() {
-    let Ok(local) = std::env::var("LOCALAPPDATA") else {
-        return;
-    };
-    let state = std::path::Path::new(&local)
-        .join(r"Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\LocalState");
-    for dir in ["TabState", "WindowState"] {
-        let _ = std::fs::remove_dir_all(state.join(dir));
-    }
-}
-
-/// The text of the first edit control (RichEdit) under `top`.
-fn editor_text(top: HWND) -> Option<String> {
-    use windows::core::BOOL;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetClassNameW, SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH,
-    };
-    unsafe extern "system" fn find(child: HWND, found: LPARAM) -> BOOL {
-        let mut class = [0u16; 64];
-        let n = unsafe { GetClassNameW(child, &mut class) } as usize;
-        let name = String::from_utf16_lossy(&class[..n]);
-        if name.contains("RichEdit") || name == "Edit" {
-            unsafe { *(found.0 as *mut HWND) = child };
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut editor = HWND::default();
-    unsafe {
-        let _ = EnumChildWindows(
-            Some(top),
-            Some(find),
-            LPARAM(&mut editor as *mut HWND as isize),
-        );
-    }
-    if editor.is_invalid() {
-        return None;
-    }
+/// The text an edit control holds.
+fn window_text(editor: HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH};
     let len = unsafe { SendMessageW(editor, WM_GETTEXTLENGTH, None, None) }.0 as usize;
     let mut buf = vec![0u16; len + 1];
     let got = unsafe {
@@ -430,7 +418,7 @@ fn editor_text(top: HWND) -> Option<String> {
         )
     }
     .0 as usize;
-    Some(String::from_utf16_lossy(&buf[..got.min(len)]))
+    String::from_utf16_lossy(&buf[..got.min(len)])
 }
 
 /// Presses F24: a key with no effect, so an event lost while a hook is stalled cannot leave a
@@ -537,14 +525,8 @@ fn pointer_injection_is_ours_and_never_looks_like_a_removed_hook() {
     use skydive_core::input_guard::Injector;
     per_monitor_dpi();
     // Inside a window of our own, so the clicks cannot open or focus anything else.
-    let (tid, hwnd, handle) = password_window();
-    thread::sleep(Duration::from_millis(500));
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect) }.unwrap();
-    let here = Point {
-        x: f64::from(rect.left + rect.right) / 2.0,
-        y: f64::from(rect.top + rect.bottom) / 2.0 + 10.0,
-    };
+    let window = TestWindow::password();
+    let here = window.centre();
     let away = Point {
         x: here.x + 20.0,
         y: here.y,
@@ -574,6 +556,4 @@ fn pointer_injection_is_ours_and_never_looks_like_a_removed_hook() {
     assert_eq!((mouse_seen, key_seen), (mouse_sent, key_sent));
     assert!(listener.self_injected_seen() >= 8);
     listener.stop();
-    unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
-    handle.join().unwrap();
 }

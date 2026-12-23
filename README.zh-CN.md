@@ -22,11 +22,11 @@
 
 ## Pi Bot 怎么用它
 
-Pi Bot 在 Electron 的 UtilityProcess 里加载这个模块（打包版是应用里的 `native/input-guard.node`，开发版用 `PIBOT_INPUT_GUARD_MODULE` 指定），所以权限仍然记在 Pi Bot.app 名下，原生代码崩溃也不会拖垮应用。无障碍树和元素操作仍由 `@trycua/cua-driver` 负责，本引擎只补上必须实时的部分。没有这个模块时，Pi Bot 照常走现有路径。
+Pi Bot 在 Electron 的 UtilityProcess 里加载这个模块（打包版是应用里的 `native/input-guard.node`，开发版用 `PIBOT_INPUT_GUARD_MODULE` 指定），所以权限仍然记在 Pi Bot.app 名下，原生代码崩溃也不会拖垮应用。无障碍树和元素操作仍由 Pi Bot 的无障碍驱动负责，本引擎只补上必须实时的部分。没有这个模块时，Pi Bot 照常走现有路径。
 
 ```
 Pi Bot（Electron 主进程 / brain）
-  ├── @trycua/cua-driver   ──▶ 无障碍树、元素操作、菜单
+  ├── 无障碍驱动           ──▶ 无障碍树、元素操作、菜单
   └── skydive（UtilityProcess + napi-rs）
         ├── input_guard    ──▶ 输入监听、打标注入、熔断、后台动作批
         └── capture        ──▶ 按窗口实时采流、帧差
@@ -94,6 +94,8 @@ node scripts/app-matrix.mjs <skydive.node 路径> safari chromium textedit   # �
 bash scripts/check-apps-vm.sh windows|linux                               # 虚拟机里的真实应用
 node bench/suite/run.mjs --dry-run                                        # 桌面任务集，不碰界面
 ```
+
+虚拟机检查和 `app-matrix.mjs` 会占用所在机器的桌面：运行时不要碰键鼠，并请用一次性的测试虚拟机。`check-linux.sh`、`check-apps-vm.sh` 和记事本目标要求把 `SKYDIVE_THROWAWAY_VM` 设为那台机器的主机名，否则拒绝运行。
 
 macOS 端到端测试需要给终端授予“输入监控”；在 macOS 27.3 上发送合成事件还需要 “System & App Protection Override”。
 

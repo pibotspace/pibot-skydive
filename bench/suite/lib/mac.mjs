@@ -1,6 +1,7 @@
 // What the harness itself does to apps on macOS: open the fixtures, read back app state for checks,
 // close what it opened, and play the person in the interruption task. Each call is narrow: it only
-// closes windows of the fixture server or documents under the bench root, never "the front window".
+// closes tabs of the fixture server and documents and folders under the bench root, never "the front
+// window". A browser window is closed only when the bench opened it and nothing else is in it.
 //
 // The dry run swaps all of this for fakeMac(), so nothing here runs without a live run.
 import { execFile } from "node:child_process";
@@ -11,13 +12,71 @@ const osa = async (script, lang = "AppleScript") =>
   (await run("osascript", ["-l", lang, "-e", script], { timeout: 20_000 })).stdout.trim();
 const q = (s) => `"${String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 
+/**
+ * Closes the tabs of `browser` whose address starts with `base`. The last tab of a window takes the
+ * window with it: that is done only for the windows in `opened` (ids); in any other window the page
+ * is replaced by an empty one.
+ */
+export const closeTabsScript = (browser, base, opened) => `
+tell application "System Events" to set isRunning to exists process ${q(browser)}
+if isRunning then
+  tell application ${q(browser)}
+    repeat with oneWindow in (get id of every window)
+      set wid to contents of oneWindow
+      try
+        repeat with i from (count of tabs of window id wid) to 1 by -1
+          try
+            if (URL of tab i of window id wid) starts with ${q(base)} then
+              if (count of tabs of window id wid) > 1 then
+                close tab i of window id wid
+              else if {${[...opened].map(Number).join(", ")}} contains wid then
+                close window id wid
+              else
+                set URL of tab i of window id wid to "about:blank"
+              end if
+            end if
+          end try
+        end repeat
+      end try
+    end repeat
+  end tell
+end if`;
+
+/** Closes the Finder windows showing the folder `root` or one inside it, whatever opened them. */
+export const closeFoldersScript = (root) => `
+tell application "System Events" to set isRunning to exists process "Finder"
+if isRunning then
+  tell application "Finder"
+    repeat with oneWindow in (get id of every Finder window)
+      try
+        set wid to contents of oneWindow
+        if (POSIX path of (target of Finder window id wid as alias)) starts with ${q(`${root}/`)} then close Finder window id wid
+      end try
+    end repeat
+  end tell
+end if`;
+
 export function realMac({ browser = "Safari" } = {}) {
-  const opened = new Set();
+  const opened = new Set(); // Finder windows
+  const openedPages = new Set(); // browser windows
+  const browserWindows = async () =>
+    (await osa(`tell application "System Events" to set isRunning to exists process ${q(browser)}
+if isRunning then tell application ${q(browser)} to get id of every window`).catch(() => "")).split(/,\s*/).filter(Boolean);
   return {
     live: true,
     browser,
     async openUrl(url) {
+      // The page may open as a tab in a window the person has: only a window that is new
+      // afterwards and shows the page is the bench's own.
+      const before = new Set(await browserWindows());
       await run("open", ["-a", browser, url]);
+      const tab = browser === "Safari" ? "current tab" : "active tab";
+      for (let i = 0; i < 20; i++) {
+        const showing = (await osa(`tell application ${q(browser)} to get id of every window whose URL of ${tab} is ${q(url)}`).catch(() => "")).split(/,\s*/).filter(Boolean);
+        for (const id of showing) if (!before.has(id)) openedPages.add(id);
+        if (showing.length) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
     },
     async openFile(path, app) {
       await run("open", ["-a", app, path]);
@@ -53,16 +112,15 @@ export function realMac({ browser = "Safari" } = {}) {
     async closeAll({ origin, root }) {
       // Each app separately: one that is not running must not stop the others.
       const scripts = [
-        browser === "Safari"
-          ? `tell application "System Events" to if exists process "Safari" then tell application "Safari" to close (every window whose URL of current tab starts with ${q(origin)})`
-          : `tell application "System Events" to if exists process ${q(browser)} then tell application ${q(browser)} to close (every window whose URL of active tab starts with ${q(origin)})`,
-        `tell application "System Events" to if exists process "TextEdit" then tell application "TextEdit" to close (every document whose path starts with ${q(root)}) saving no`,
-        `tell application "System Events" to if exists process "Finder" then tell application "Finder" to close (every Finder window whose target as alias as text contains "TeamFiles")`,
+        closeTabsScript(browser, `${origin}/`, openedPages),
+        `tell application "System Events" to if exists process "TextEdit" then tell application "TextEdit" to close (every document whose path starts with ${q(`${root}/`)}) saving no`,
+        closeFoldersScript(root),
       ];
       for (const s of scripts) await osa(s).catch(() => {});
       // The bench's own Finder windows, one by one (one that is already gone must not stop the rest).
       for (const id of opened) await osa(`tell application "Finder" to if exists Finder window id ${Number(id)} then close Finder window id ${Number(id)}`).catch(() => {});
       opened.clear();
+      openedPages.clear();
     },
     /**
      * The person takes over: a small real pointer move (an untagged CGEvent, which every agent

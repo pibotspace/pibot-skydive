@@ -1,5 +1,13 @@
 # Runs inside the Windows VM (via winps.sh): the real-app matrix (scripts/app-matrix.mjs)
 # against the release module, in the logged-in user's desktop session. Exit code 1 on failure.
+# It takes over the desktop and types into real apps, so it runs only on a machine named as a
+# throwaway one: SKYDIVE_THROWAWAY_VM must be this machine's host name. app-matrix.mjs closes
+# what it started, by process id; no other process and no saved session is touched.
+$name = [Net.Dns]::GetHostName()
+if ($env:SKYDIVE_THROWAWAY_VM -ne $name) {
+  "refused: set SKYDIVE_THROWAWAY_VM=$name if this is a throwaway test machine"
+  exit 2
+}
 $d = "$env:USERPROFILE\skydive-test"
 New-Item -ItemType Directory -Force $d | Out-Null
 
@@ -17,14 +25,5 @@ foreach ($f in "skydive.node", "app-matrix.mjs", "matrix-targets.txt") {
 }
 $targets = (Get-Content "$d\matrix-targets.txt" -Raw).Trim() -split "\s+"
 
-# Notepad restores the tabs of a killed instance as extra windows that take our keys: start
-# from none. Edge windows left from an earlier run would be granted too: close them.
-foreach ($p in "notepad", "msedge") { Get-Process $p -ErrorAction SilentlyContinue | Stop-Process -Force }
-Start-Sleep -Milliseconds 800
-$np = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\LocalState"
-foreach ($s in "TabState", "WindowState") { Remove-Item -Recurse -Force "$np\$s" -ErrorAction SilentlyContinue }
-
 & $node "$d\app-matrix.mjs" "$d\skydive.node" @targets 2>&1 | Out-String
-$rc = $LASTEXITCODE
-foreach ($p in "notepad", "msedge") { Get-Process $p -ErrorAction SilentlyContinue | Stop-Process -Force }
-exit $rc
+exit $LASTEXITCODE

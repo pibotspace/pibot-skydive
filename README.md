@@ -39,12 +39,12 @@ offer computer use on Wayland.
 Pi Bot loads the module (`native/input-guard.node` in the app bundle; `PIBOT_INPUT_GUARD_MODULE`
 in development builds) in an Electron UtilityProcess, so permissions stay with Pi Bot.app and a
 native crash can't take the app down. Accessibility trees and element actions stay with
-`@trycua/cua-driver`; this engine adds what has to be real-time. Without the module, Pi Bot keeps
+Pi Bot's accessibility driver; this engine adds what has to be real-time. Without the module, Pi Bot keeps
 working on its existing paths.
 
 ```
 Pi Bot (Electron main / brain)
-  ├── @trycua/cua-driver   ──▶ accessibility trees, element actions, menus
+  ├── accessibility driver ──▶ accessibility trees, element actions, menus
   └── skydive (UtilityProcess + napi-rs)
         ├── input_guard    ──▶ input listening, tagged injection, fuse, background batches
         └── capture        ──▶ live per-window streams, frame diffs
@@ -116,6 +116,10 @@ node scripts/app-matrix.mjs <path/to/skydive.node> safari chromium textedit   # 
 bash scripts/check-apps-vm.sh windows|linux                                 # real apps in a VM
 node bench/suite/run.mjs --dry-run                                          # desktop task suite, no GUI
 ```
+
+The VM checks and `app-matrix.mjs` take over the desktop they run on: keep hands off, and use a
+throwaway VM. `check-linux.sh`, `check-apps-vm.sh` and the Notepad targets refuse to run unless
+`SKYDIVE_THROWAWAY_VM` is set to that machine's host name.
 
 The macOS end-to-end tests need Input Monitoring for the terminal, and on macOS 27.3 also
 "System & App Protection Override" to post events.

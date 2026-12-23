@@ -14,13 +14,17 @@
 //            command line that opens the URL appended to it, e.g. an Electron app and its main.cjs)
 //   Windows: edge, notepad, vscode
 //   Linux:   firefox, chromium, gedit, texteditor (GNOME Text Editor)
-// Keep hands off keyboard and mouse while it runs: real input trips the guard (by design).
+// It takes over the desktop: keep hands off keyboard and mouse while it runs (real input trips
+// the guard, by design). Browsers run under a profile of the test's own and Safari in a window of
+// its own; at the end only what this script started is closed. The Notepad targets run only on a
+// throwaway machine, with SKYDIVE_THROWAWAY_VM set to its host name: Notepad keeps every file in
+// one shared session with the person's own tabs.
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, hostname, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 
 const [modPath, ...targets] = process.argv.slice(2);
 const mod = createRequire(import.meta.url)(modPath);
@@ -73,7 +77,7 @@ async function waitFront(target) {
     const pid = frontPid();
     if (pid && pid !== process.pid) {
       last = processName(pid);
-      if (want.test(last)) return pid;
+      if (want.test(last) && runsOwnProfile(target, pid)) return pid;
     }
     await sleep(200);
   }
@@ -341,15 +345,128 @@ const browserTail = () => {
     return "";
   }
 };
+// ---- what this script started, and closing it ---------------------------------------------
+const profiles = {}; // browser -> { dir, made }: made here, so removed here
+const groups = []; // Linux: process groups (each started app leads its own)
+const notepads = new Set(); // Windows: pids
+const safariWindows = new Set(); // window ids
+
+/**
+ * A profile folder of the test's own: SKYDIVE_<BROWSER>_PROFILE (the VM scripts give a fresh one per
+ * run, so no restored session or first-run page takes the window meant for the test page), or a new
+ * one, inside the snap's own home where the browser is a snap, which can use no other place.
+ */
+function ownProfile(name) {
+  if (!profiles[name]) {
+    const given = process.env[`SKYDIVE_${name.toUpperCase()}_PROFILE`];
+    const snap = join(homedir(), "snap", name, "common");
+    profiles[name] = given
+      ? { dir: given, made: false }
+      : { dir: mkdtempSync(join(!win && existsSync(snap) ? snap : tmpdir(), "skydive-matrix-")), made: true };
+  }
+  return profiles[name].dir;
+}
+
+/** Whether `pid` is the browser this script started, not the person's own in front. */
+function runsOwnProfile(target, pid) {
+  const own = profiles[target]?.dir;
+  if (!own) return true;
+  const line = win
+    ? sh("powershell", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`])
+    : readFileSync(`/proc/${pid}/cmdline`, "utf8");
+  return line.includes(own);
+}
+
+function start(cmd, args) {
+  const child = spawn(cmd, args, { detached: true, stdio: ["ignore", browserLog(), browserLog()] });
+  if (!win && child.pid) groups.push(child.pid);
+  child.unref();
+}
+
+/** Opens the page in a new Safari window and remembers its id. */
+function openSafari() {
+  const id = Number(
+    sh("osascript", ["-e", `tell application "Safari"
+  make new document with properties {URL:"${url}"}
+  repeat 100 times
+    repeat with oneWindow in (get id of every window)
+      set wid to contents of oneWindow
+      try
+        if URL of current tab of window id wid is "${url}" then return wid
+      end try
+    end repeat
+    delay 0.1
+  end repeat
+end tell
+return 0`]),
+  );
+  if (!id) throw new Error("Safari showed no window with the test page");
+  safariWindows.add(id);
+}
+
+/** Closes the Safari windows opened here; one that got other tabs since loses only ours. */
+function closeSafari() {
+  for (const id of safariWindows)
+    try {
+      sh("osascript", ["-e", `tell application "Safari"
+  repeat with i from (count of tabs of window id ${id}) to 1 by -1
+    if (URL of tab i of window id ${id}) starts with "${base}" then
+      if (count of tabs of window id ${id}) > 1 then
+        close tab i of window id ${id}
+      else
+        close window id ${id}
+      end if
+    end if
+  end repeat
+end tell`]);
+    } catch {}
+  safariWindows.clear();
+}
+
+let closed = false;
+function closeStarted() {
+  if (closed) return;
+  closed = true;
+  macChromium?.kill();
+  if (mac) closeSafari();
+  for (const pid of groups)
+    try {
+      process.kill(-pid);
+    } catch {}
+  for (const pid of notepads)
+    try {
+      process.kill(pid);
+    } catch {}
+  if (win && profiles.edge)
+    try {
+      sh("powershell", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${profiles.edge.dir.replaceAll("'", "''")}') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]);
+    } catch {}
+  for (const { dir, made } of Object.values(profiles))
+    if (made)
+      try {
+        // A browser can hold its profile for a moment after it ends.
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      } catch {}
+}
+process.on("exit", closeStarted);
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
+
 let macChromium = null;
-process.on("exit", () => macChromium?.kill());
 function openBrowser(target) {
-  if (target === "safari") return execFileSync("open", ["-a", "Safari", url]);
-  if (target === "edge") return spawn("cmd", ["/c", "start", "", "msedge", "--new-window", url], { detached: true, windowsHide: true }).unref();
-  // SKYDIVE_FIREFOX_PROFILE: a profile folder of the test's own (the VM scripts give a fresh one
-  // per run, so no restored session or first-run page takes the window meant for the test page).
-  const profile = process.env.SKYDIVE_FIREFOX_PROFILE ? ["-profile", process.env.SKYDIVE_FIREFOX_PROFILE] : [];
-  if (target === "firefox") return spawn("firefox", [...profile, "--new-window", url], { detached: true, stdio: ["ignore", browserLog(), browserLog()] }).unref();
+  if (target === "safari") {
+    openSafari();
+    // To the front: only LaunchServices can do that for a process that is not in front itself.
+    return execFileSync("open", ["-a", "Safari"]);
+  }
+  if (target === "edge") {
+    const exe = [process.env["ProgramFiles(x86)"], process.env.ProgramFiles]
+      .filter(Boolean)
+      .map((d) => join(d, "Microsoft\\Edge\\Application\\msedge.exe"))
+      .find((p) => existsSync(p));
+    if (!exe) throw new Error("Microsoft Edge not found");
+    return start(exe, [`--user-data-dir=${ownProfile("edge")}`, "--no-first-run", "--no-default-browser-check", "--new-window", url]);
+  }
+  if (target === "firefox") return start("firefox", ["-profile", ownProfile("firefox"), "--new-window", url]);
   if (target === "chromium" && mac) {
     const [cmd, ...args] = (process.env.SKYDIVE_CHROMIUM ?? "").split(" ").filter(Boolean);
     if (!cmd) throw new Error("set SKYDIVE_CHROMIUM to a Chromium command line on macOS");
@@ -359,12 +476,10 @@ function openBrowser(target) {
     return;
   }
   if (target === "chromium") {
-    // A profile of the test's own (SKYDIVE_CHROMIUM_PROFILE; the VM script puts it inside the
-    // snap's home), and --no-sandbox only when the test runs as root, which Chromium requires;
-    // --test-type drops the warning bar that flag adds, which would push the page down.
-    const own = process.env.SKYDIVE_CHROMIUM_PROFILE ? [`--user-data-dir=${process.env.SKYDIVE_CHROMIUM_PROFILE}`] : [];
+    // --no-sandbox only when the test runs as root, which Chromium requires; --test-type drops
+    // the warning bar that flag adds, which would push the page down.
     const root = process.getuid?.() === 0 ? ["--no-sandbox", "--test-type"] : [];
-    return spawn("chromium", [...own, ...root, "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check", "--new-window", url], { detached: true, stdio: ["ignore", browserLog(), browserLog()] }).unref();
+    return start("chromium", [`--user-data-dir=${ownProfile("chromium")}`, ...root, "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check", "--new-window", url]);
   }
   throw new Error(`unknown browser ${target}`);
 }
@@ -512,19 +627,48 @@ function openEditor(target, file) {
   if (target === "textedit") return execFileSync("open", ["-a", "TextEdit", file]);
   if (target === "vscode" && mac) return execFileSync("open", ["-na", "Visual Studio Code", "--args", "-n", file]);
   if (target === "vscode") return spawn("cmd", ["/c", "code", "-n", file], { detached: true, windowsHide: true }).unref();
-  if (target === "notepad") return spawn("notepad.exe", [file], { detached: true }).unref();
-  if (target === "gedit") return spawn("gedit", [file], { detached: true, stdio: "ignore" }).unref();
-  if (target === "texteditor") return spawn("gnome-text-editor", ["--standalone", file], { detached: true, stdio: "ignore" }).unref();
+  if (target === "notepad") {
+    if (process.env.SKYDIVE_THROWAWAY_VM?.toLowerCase() !== hostname().toLowerCase())
+      throw new Error(`Notepad shares one session with the person's own tabs: set SKYDIVE_THROWAWAY_VM=${hostname()} if this is a throwaway test machine`);
+    // The Notepad that comes to the front must be one started here, to be closed at the end.
+    if (!notepads.size && sh("powershell", ["-NoProfile", "-Command", "@(Get-Process notepad -ErrorAction SilentlyContinue).Count"]) !== "0")
+      throw new Error("Notepad is already open: close it first");
+    return spawn("notepad.exe", [file], { detached: true }).unref();
+  }
+  if (target === "gedit") return start("gedit", ["--standalone", file]);
+  if (target === "texteditor") return start("gnome-text-editor", ["--standalone", file]);
   throw new Error(`unknown editor ${target}`);
+}
+
+/**
+ * The editor in front, showing our file: an editor may open restored windows of its own, and what is
+ * typed must not go into any other document.
+ */
+async function editorInFront(target, file) {
+  const pid = await waitFront(target);
+  if (target === "notepad") notepads.add(pid);
+  const name = basename(file, ".txt");
+  for (let i = 0; i < 25; i++) {
+    if (target === "textedit") {
+      const path = sh("osascript", ["-e", 'tell application "TextEdit" to get path of front document']);
+      if (path && existsSync(path) && realpathSync(path) === realpathSync(file)) return pid;
+    } else {
+      // Front to back on Windows and Linux; macOS gives no order, so there any window will do.
+      const titles = mod.backgroundWindows(pid).map((w) => w.title);
+      if ((mac ? titles : titles.slice(0, 1)).some((t) => t.includes(name))) return pid;
+    }
+    await sleep(200);
+  }
+  throw new Error(`the window of ${target} in front does not show the test's file`);
 }
 
 async function editor(target) {
   console.log(`\n== ${target}`);
-  const file = join(scratch, `${target}.txt`);
+  const file = join(scratch, `skydive-${target}-${process.pid}.txt`);
   writeFileSync(file, "");
   openEditor(target, file);
   await sleep(1500);
-  const pid = await waitFront(target);
+  const pid = await editorInFront(target, file);
   await sleep(2500);
   check(target, "editor in front", true, `pid ${pid} (${processName(pid)})`);
   const text = `${TEXT}\nline2 中文第二行`;
@@ -630,7 +774,7 @@ async function background(target) {
     // With Safari in front its new window would be in front too: nothing would be in the background.
     if (safari && safari === before) return check(`bg-${target}`, "ran", false, "Safari is the app in front: put another app in front first");
     // A new window; "make new document" does not activate Safari.
-    execFileSync("osascript", ["-e", `tell application "Safari" to make new document with properties {URL:"${url}"}`]);
+    openSafari();
     pid = Number(sh("pgrep", ["-x", "Safari"]).split("\n")[0]);
   } else {
     openBrowser(target);
@@ -731,7 +875,7 @@ async function background(target) {
   await step("a password field is refused", [{ type: "click", ...P(a.p) }, { type: "type", text: "secret" }], () => true, "failed");
   check(name, "nothing reached the password field", state.p === 0 && state.t === typed, `password length ${state.p}`);
   if (!mac) await takeover(name, pid, win.id, [{ type: "click", ...P(a.b) }], () => state.c);
-  if (target === "safari") execFileSync("osascript", ["-e", `tell application "Safari" to close (every window whose name contains "background matrix")`]);
+  if (target === "safari") closeSafari();
   cover?.kill();
   cover = null;
 }
@@ -757,11 +901,11 @@ async function takeover(name, pid, windowId, act, count) {
 // borrowed Ctrl+S and read the file back.
 async function backgroundEditor(target) {
   const name = `bg-${target}`;
-  const file = join(scratch, `${name}.txt`);
+  const file = join(scratch, `skydive-${name}-${process.pid}.txt`);
   writeFileSync(file, "");
   openEditor(target, file);
   await sleep(1500);
-  const pid = await waitFront(target);
+  const pid = await editorInFront(target, file);
   await sleep(2000);
   const before = await putCoverInFront();
   let w;

@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # Runs inside the Linux VM (as root, via prlctl exec): starts a private Xvfb display with
 # openbox, then every Rust test binary (live tests included) and the Node smoke tests.
+# It runs as root, so it runs only on a machine named as a throwaway one: SKYDIVE_THROWAWAY_VM
+# must be this machine's host name. The display and the session bus are its own, and it ends
+# only processes it started.
 # Usage: linux-tests.sh <share url>
 set -uo pipefail
+name="$(hostname)"
+if [[ "${SKYDIVE_THROWAWAY_VM:-}" != "$name" ]]; then
+  echo "refused: set SKYDIVE_THROWAWAY_VM=$name if this is a throwaway test machine" >&2
+  exit 2
+fi
 # A D-Bus session of our own: AT-SPI (the accessibility bus) starts in it on demand, so the
 # probe's password-field check can be tested.
 if [[ -z "${SKYDIVE_IN_DBUS:-}" ]]; then
@@ -24,13 +32,21 @@ for f in skydive.node napi-smoke.mjs window-capture-smoke.mjs gtk-focus.py; do f
 export SKYDIVE_GTK_HELPER="$d/gtk-focus.py"
 only="${2:-}"   # "core": Rust tests only
 
-# A display of our own, so nothing depends on (or disturbs) the VM's desktop session.
-export DISPLAY=:99
-pkill -f "Xvfb :99" 2>/dev/null; sleep 0.3
-Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+tmp="$(mktemp -d)"
+xvfb="" wm="" helper=""
+cleanup() {
+  for p in $helper $wm $xvfb; do kill "$p" 2>/dev/null; done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+# A display of our own: Xvfb picks a free number and writes it to the file.
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$tmp/display" >"$tmp/xvfb.log" 2>&1 &
 xvfb=$!
-for _ in $(seq 1 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
-openbox >/tmp/openbox.log 2>&1 &
+for _ in $(seq 1 50); do [[ -s "$tmp/display" ]] && break; sleep 0.1; done
+[[ -s "$tmp/display" ]] || { echo "Xvfb did not start" >&2; cat "$tmp/xvfb.log" >&2; exit 1; }
+DISPLAY=":$(<"$tmp/display")"
+export DISPLAY
+openbox >"$tmp/openbox.log" 2>&1 &
 wm=$!
 sleep 1
 
@@ -60,9 +76,7 @@ if [[ "$only" != core ]]; then
     ./node/bin/node bench.mjs "$d/skydive.node" "$helper" $((X + WIDTH / 2)) $((Y + HEIGHT / 2)) "$win" || failed=$((failed+1))
     rm -f bench.mjs
   fi
-  kill $helper 2>/dev/null
 fi
 
-kill $wm $xvfb 2>/dev/null
 echo "failures: $failed"
 exit $((failed != 0))

@@ -8,7 +8,7 @@ PiBot Skydive 是 Pi Bot 电脑操作里的实时部分。它能在几毫秒内�
 
 ```
 Pi Bot（Electron）
-  ├── 无障碍层（@trycua/cua-driver）  ──▶ 无障碍树、元素操作、菜单
+  ├── 无障碍层  ──▶ 无障碍树、元素操作、菜单
   └── UtilityProcess 里的 skydive.node
         ├── input_guard   监听、仲裁、熔断、注入、安全探针、后台动作批
         ├── capture       各平台采流、帧差、最新帧

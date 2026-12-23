@@ -3,7 +3,7 @@
 // 需要：运行它的终端有“输入监控”“辅助功能”“录屏与系统录音”权限。
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { deflateSync, crc32 } from "node:zlib";
 import path from "node:path";
@@ -103,6 +103,19 @@ writeFileSync(doc, "");
 execFileSync("open", ["-a", "TextEdit", doc]);
 await sleep(1500);
 const textEdit = Number(execFileSync("pgrep", ["-xn", "TextEdit"], { encoding: "utf8" }).trim());
+// 只往演示自己打开的文档里打字：TextEdit 里可能还开着别的文档。把它的窗口带到最前，再核对一遍。
+async function showDoc() {
+  execFileSync("open", ["-a", "TextEdit", doc]);
+  for (let i = 0; i < 30; i++) {
+    await sleep(100);
+    if (frontPid() !== textEdit) continue;
+    try {
+      const front = execFileSync("osascript", ["-e", 'tell application "TextEdit" to get path of front document'], { encoding: "utf8" }).trim();
+      if (realpathSync(front) === realpathSync(doc)) return true;
+    } catch {}
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------- 1. 实时采流
 console.log(bold("\n① 实时采流"));
@@ -159,7 +172,7 @@ await pause("准备好就开始，开始后手先离开键鼠");
 const engine = new mod.InputGuardEngine([]);
 engine.start();
 engine.setGrantedPids([textEdit]);
-await activate(textEdit);
+await showDoc();
 await sleep(800);
 
 const text = "skydive 正在替你打字。动一下鼠标试试，它会马上停下来。This is typed by skydive. ";
@@ -179,11 +192,15 @@ async function armWhenQuiet() {
   }
 }
 for (let attempt = 1; attempt <= 3; attempt++) {
-  if (!(await activate(textEdit))) {
-    console.log("  TextEdit 没能切到前台：请手动点一下 TextEdit 窗口，手再离开键鼠。");
+  if (!(await showDoc())) {
+    console.log("  演示文档 skydive-demo.txt 没能到最前面：请手动点一下它的窗口，手再离开键鼠。");
     await sleep(3000);
   }
   await armWhenQuiet();
+  if (!(await showDoc())) {
+    console.log("  最前面的不是演示文档，这次不打字。");
+    continue;
+  }
   const started = performance.now();
   const report = JSON.parse(await engine.runBatch(JSON.stringify(actions)));
   const secs = ((performance.now() - started) / 1000).toFixed(1);

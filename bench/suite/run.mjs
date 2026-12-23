@@ -24,8 +24,9 @@ import { CHECK_VERSION, interruptMetrics, promptOf, TASKS } from "./tasks.mjs";
 
 export const SUITE_VERSION = "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Apps that are never counted as foreign: terminals and editors running the bench, and the Windows shell.
-const HARNESS_APPS = ["shell", "Terminal", "iTerm2", "Ghostty", "WezTerm", "Alacritty", "kitty", "Code", "Visual Studio Code", "osascript", "Claude"];
+// Apps that are never counted as foreign: terminals and editors running the bench, and the Windows
+// shell. BENCH_HOST_APPS adds more, separated by commas.
+const HARNESS_APPS = ["shell", "Terminal", "iTerm2", "Ghostty", "WezTerm", "Alacritty", "kitty", "Code", "Visual Studio Code", "osascript", ...(process.env.BENCH_HOST_APPS ?? "").split(",").filter(Boolean)];
 
 function pickTasks(spec) {
   if (!spec) return TASKS.filter((t) => !t.extra);

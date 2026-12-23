@@ -3,9 +3,11 @@
 # release module) and runs everything in the Parallels Linux VM on a private Xvfb display.
 # Needs: cargo-zigbuild, zig, the VM running with xvfb, openbox, x11-utils installed.
 # Start/stop the VM yourself; keep at most one test VM running at a time.
+# The tests run as root there: SKYDIVE_THROWAWAY_VM must be the VM's own host name, or they refuse.
 # Env: SKYDIVE_LINUX_TARGET (default aarch64-unknown-linux-gnu), SKYDIVE_LINUX_VM.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${SKYDIVE_THROWAWAY_VM:?set it to the host name of the VM, which must be a throwaway test machine}"
 target="${SKYDIVE_LINUX_TARGET:-aarch64-unknown-linux-gnu}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/zig}"
 share="$PWD/target/vm-share/linux"
