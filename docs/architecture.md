@@ -143,8 +143,9 @@ not using, without changing the front app or moving the pointer.
   target window's IME off for the batch and back on afterwards. Characters are sent one
   `SendInput` call each, because modern Notepad drops or reorders faster input.
 - **Linux:** characters missing from the keyboard layout are mapped onto spare keycodes in
-  batches of up to 32, and the map is restored afterwards. Only keycodes that are empty at that
-  moment are used, and a keycode that someone else has set since is left alone. Borrowed keycodes
+  batches of up to 32, and the map is restored afterwards, once the app has answered a window
+  manager's ping (it looks characters up when it reads a key, which a busy app does late). Only
+  keycodes that are empty at that moment are used, and a keycode that someone else has set since is left alone. Borrowed keycodes
   are listed in a property on the root window, so that the next start empties those of a process
   that was killed while typing. Modifiers are always released, even on errors.
 

@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    self, Atom, AtomEnum, ConnectionExt as _, EventMask, KeyButMask, KeyPressEvent, Keycode,
-    Keysym, Window,
+    self, Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
+    EventMask, KeyButMask, KeyPressEvent, Keycode, Keysym, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -426,6 +426,9 @@ const MAX_SPARES: usize = 32;
 /// Time for clients to refresh their keymap after a mapping change (MappingNotify), both before
 /// the keys that use it and before it changes back.
 const MAPPING_SETTLE: Duration = Duration::from_millis(20);
+/// How long an app may take to say that it has read the keys sent to it, before the borrowed
+/// keycodes change back all the same.
+const READ_WITHIN: Duration = Duration::from_secs(3);
 
 /// Property on the root window that lists the borrowed keycodes as (process, keycode, keysym).
 /// The server keeps a changed mapping after the client is gone, so a process that was killed while
@@ -556,6 +559,73 @@ impl Keyboard {
     }
 }
 
+/// The window that has the keyboard, by the window manager's word or the server's.
+fn in_front(conn: &RustConnection, root: Window) -> Option<Window> {
+    let active = intern(conn, "_NET_ACTIVE_WINDOW").ok()?;
+    let reply = conn
+        .get_property(false, root, active, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let window = reply.value32().and_then(|mut v| v.next());
+    window.filter(|w| *w != 0).or_else(|| {
+        let focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
+        (focus > 1).then_some(focus)
+    })
+}
+
+/// Asks the app of `window` to answer once it has read everything sent to it so far (the
+/// `_NET_WM_PING` a window manager sends), and waits while `go_on` allows it. `None` when the
+/// window does not take part, else whether the answer came.
+fn read_so_far(
+    conn: &RustConnection,
+    root: Window,
+    window: Window,
+    go_on: impl Fn(Duration) -> bool,
+) -> Option<bool> {
+    static ASKED: AtomicU32 = AtomicU32::new(1);
+    let protocols = intern(conn, "WM_PROTOCOLS").ok()?;
+    let ping = intern(conn, "_NET_WM_PING").ok()?;
+    let known = conn
+        .get_property(false, window, protocols, AtomEnum::ATOM, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    if !known.value32()?.any(|atom| atom == ping) {
+        return None;
+    }
+    // A number of ours, so that no answer to the window manager is taken for this one.
+    let token = (std::process::id() << 12) ^ ASKED.fetch_add(1, Ordering::Relaxed);
+    let listen = |mask| {
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))
+            .is_ok()
+    };
+    // The answer is sent to the root window, for those who watch its children.
+    if !listen(EventMask::SUBSTRUCTURE_NOTIFY) {
+        return None;
+    }
+    let ask = ClientMessageEvent::new(32, window, protocols, [ping, token, window, 0, 0]);
+    let sent = conn
+        .send_event(false, window, EventMask::NO_EVENT, ask)
+        .is_ok()
+        && conn.flush().is_ok();
+    let started = Instant::now();
+    let mut answered = false;
+    while sent && !answered {
+        match conn.poll_for_event() {
+            Ok(Some(Event::ClientMessage(m))) if m.type_ == protocols && m.format == 32 => {
+                let data = m.data.as_data32();
+                answered = data[0] == ping && data[1] == token;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) if go_on(started.elapsed()) => thread::sleep(Duration::from_millis(1)),
+            _ => break,
+        }
+    }
+    listen(EventMask::NO_EVENT);
+    Some(answered)
+}
+
 struct Xconn {
     conn: RustConnection,
     root: Window,
@@ -569,6 +639,8 @@ pub struct LinuxInjector {
     x: Option<Xconn>,
     /// Keys go straight to this window instead of through XTEST.
     to: Option<Window>,
+    /// A window that did not answer `read_so_far`: not waited for again.
+    silent: Option<Window>,
 }
 
 impl std::fmt::Debug for LinuxInjector {
@@ -605,6 +677,7 @@ impl LinuxInjector {
             pacing,
             x: None,
             to: None,
+            silent: None,
         }
     }
 
@@ -849,9 +922,37 @@ impl LinuxInjector {
         Ok(codes)
     }
 
+    /// Waits until the app has read the keys sent so far. It looks up a key's character when it
+    /// reads the event, on the keyboard as it is then: a busy app that comes to the last keys after
+    /// their keycodes were emptied again loses those characters, and with the next group on the
+    /// same keycodes they become others.
+    fn await_read(&mut self) {
+        let (fuse, to, silent) = (self.fuse.clone(), self.to, self.silent);
+        let Ok(xc) = self.x() else { return };
+        let Some(window) = to.or_else(|| in_front(&xc.conn, xc.root)) else {
+            return;
+        };
+        if silent == Some(window) {
+            return;
+        }
+        // Once the person took over, the keyboard goes back to them soon.
+        let answer = read_so_far(&xc.conn, xc.root, window, |waited| {
+            waited
+                < if fuse.is_armed() {
+                    READ_WITHIN
+                } else {
+                    MAPPING_SETTLE
+                }
+        });
+        if answer == Some(false) && fuse.is_armed() {
+            self.silent = Some(window);
+        }
+    }
+
     /// Empties the borrowed keycodes again, each only while it still holds our character. An error
     /// on one does not keep the others mapped.
     fn return_spares(&mut self, codes: &[Keycode], syms: &[Keysym]) -> Result<()> {
+        self.await_read();
         let xc = self.x()?;
         let (conn, root) = (&xc.conn, xc.root);
         let mut result = conn
