@@ -266,3 +266,52 @@ fn unreadable_focus_blocks_keyboard_under_its_own_name() {
     );
     assert!(check_action(&policy, &UnreadableFocus, &click(50.0)).is_ok());
 }
+
+/// x >= 100 处 pid 2 的窗口在最上面；x < 200 时点击会穿过它落到 pid 1。
+struct SeeThrough;
+
+impl SafetyProbe for SeeThrough {
+    fn window_owner_at(&self, at: Point) -> Option<i32> {
+        probe().window_owner_at(at)
+    }
+    fn passes_through(&self, at: Point, granted: &dyn Fn(i32) -> bool) -> bool {
+        assert!(at.x >= 100.0, "asked only where the owner was refused");
+        at.x < 200.0 && granted(1)
+    }
+    fn frontmost_pid(&self) -> Option<i32> {
+        Some(1)
+    }
+    fn secure_input_active(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_window_that_lets_the_click_through_does_not_refuse_it() {
+    let policy = Policy::new([1]);
+    let drag = |from: f64, to: f64| Action::Drag {
+        from: p(from),
+        to: p(to),
+        button: MouseButton::Left,
+    };
+    for ok in [
+        click(50.0),
+        click(150.0),
+        drag(50.0, 150.0),
+        drag(150.0, 50.0),
+    ] {
+        assert!(check_action(&policy, &SeeThrough, &ok).is_ok());
+    }
+    for refused in [click(250.0), drag(50.0, 250.0), drag(250.0, 50.0)] {
+        assert_eq!(
+            denied(check_action(&policy, &SeeThrough, &refused)),
+            "pid 2 not granted"
+        );
+    }
+    // 穿过去的应用没有授权：仍然拒绝。
+    let other = Policy::new([3]);
+    assert_eq!(
+        denied(check_action(&other, &SeeThrough, &click(150.0))),
+        "pid 2 not granted"
+    );
+}

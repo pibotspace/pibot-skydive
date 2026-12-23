@@ -16,6 +16,12 @@ pub struct Policy {
 pub trait SafetyProbe {
     /// PID owning the topmost window under `at`, skipping our own overlays.
     fn window_owner_at(&self, at: Point) -> Option<i32>;
+    /// Whether the window that [`Self::window_owner_at`] names lets a click at `at` through to a
+    /// window of a process that `granted` accepts. Asked only after that owner was refused. A
+    /// probe that cannot tell keeps this default, which leaves the point refused.
+    fn passes_through(&self, _at: Point, _granted: &dyn Fn(i32) -> bool) -> bool {
+        false
+    }
     /// PID of the app that currently receives keyboard input.
     fn frontmost_pid(&self) -> Option<i32>;
     /// Whether secure keyboard entry (e.g. a focused password field) is active.
@@ -94,12 +100,12 @@ impl PolicyHandle {
 }
 
 /// Returns `Err(PolicyDenied)` unless the topmost window under `at` belongs to
-/// a granted process.
+/// a granted process, or provably lets the click through to one.
 fn check_point(policy: &Policy, probe: &impl SafetyProbe, at: Point) -> Result<()> {
     let pid = probe
         .window_owner_at(at)
         .ok_or_else(|| Error::PolicyDenied(format!("no window at ({}, {})", at.x, at.y)))?;
-    if !policy.allows(pid) {
+    if !policy.allows(pid) && !probe.passes_through(at, &|under| policy.allows(under)) {
         return Err(Error::PolicyDenied(format!("pid {pid} not granted")));
     }
     Ok(())

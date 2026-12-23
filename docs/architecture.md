@@ -86,6 +86,10 @@ stop the Bot.
 
 1. **The app under the point is granted.** The window under the target point is hit-tested
    (overlay processes are skipped) and its process compared with the granted snapshot.
+   On macOS, a system window may span the whole display and still let clicks through, as
+   Notification Center's does while a banner shows. If only such windows lie over a granted app,
+   the engine asks the system which element is at the point. The point is free only if that
+   element belongs to the granted app; the banner itself, or no answer within 250 ms, refuses it.
 2. **The keyboard goes only to a granted front app,** read live on every check. On macOS,
    `NSWorkspace.frontmostApplication` is a cached value that Node processes never refresh, so the
    engine reads `GetFrontProcess` and cross-checks it with the app's `AXFrontmost`.
