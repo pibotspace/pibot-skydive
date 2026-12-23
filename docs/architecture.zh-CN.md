@@ -74,7 +74,7 @@ Pi Bot（Electron）
 |---|---|---|
 | macOS | 对窗口自己的元素做无障碍操作：按下、弹出菜单、增减、滚动到可见、聚焦、写入值 | 合成的鼠标事件到不了后台窗口。快捷键和菜单命令需要前台；不开放元素的应用（如 VS Code 的编辑区）没有后台路径 |
 | Windows | UI Automation 模式（Invoke、Toggle、Select、Expand、RangeValue、Scroll、Value）；RichEdit 编辑框用 `EM_REPLACESEL` | Chromium 系应用执行 UIA 动作时会跑到前台，所以只有“按一下”在后台做；右键菜单一定要前台 |
-| Linux | AT-SPI 动作、Value、`Component.ScrollTo`、EditableText 并读回核对 | Firefox 网页不接受无障碍改字，读回会发现，随后把文字作为按键事件只发给这个窗口；第一个字符在输入框里出现后才发其余的 |
+| Linux | AT-SPI 动作、Value、`Component.ScrollTo`、EditableText 并读回核对 | Firefox 网页不接受无障碍改字，读回会发现，随后把文字作为按键事件只发给这个窗口；光标停在该在的位置、前两个字符逐个在那里出现后，才发其余的 |
 
 - 后台做不到的步骤，在发出任何输入之前报 `needs foreground`，宿主可以改用 `runBorrowedBatch`。
 - `runBorrowedBatch` 把窗口切到前台，按正常的前台检查执行，再把前台应用和鼠标位置还回去；如果这一步里人接管了，就不还。人一接管，引擎马上停止争取前台。Wayland 下不支持借用。

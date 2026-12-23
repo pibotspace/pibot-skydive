@@ -97,6 +97,11 @@ const VERIFY_WITHIN: Duration = Duration::from_millis(500);
 const FIRST_KEY_WITHIN: Duration = Duration::from_millis(1500);
 /// The longest wait for sent keys, for a field that changes all the time by itself.
 const KEYS_WITHIN: Duration = Duration::from_secs(5);
+/// How long a caret put somewhere is left alone before the next key. A browser moves it in another
+/// process: a move that arrives after the first key puts the rest of the text elsewhere (measured).
+const CARET_SETTLE: Duration = Duration::from_millis(60);
+/// How often in a row the caret has to be read in its place.
+const CARET_READS: usize = 3;
 /// The text went in, but the field holds something else than expected.
 const MISSING_TEXT: &str = "the field does not show the text";
 /// The text went in, but the field cannot be read.
@@ -435,6 +440,13 @@ impl Tree {
         self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok()
     }
 
+    /// Where the caret is, for a field that says so.
+    fn caret(&self, e: &Element) -> Option<usize> {
+        self.get(e, TEXT, "CaretOffset")
+            .and_then(|v| i32::try_from(v).ok())
+            .and_then(|c| usize::try_from(c).ok())
+    }
+
     /// The selection, or with none the caret, in characters as (start, length).
     fn selection(&self, e: &Element, length: usize) -> (usize, usize) {
         let n: i32 = self.bus.call(e, TEXT, "GetNSelections", &()).unwrap_or(0);
@@ -449,24 +461,36 @@ impl Tree {
                 }
             }
         }
-        let caret = self
-            .get(e, TEXT, "CaretOffset")
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|c| *c >= 0)
-            .map_or(length, |c| c as usize);
+        let caret = self.caret(e).unwrap_or(length);
         (caret.min(length), 0)
     }
 }
 
-/// Whether `now` is `before` with `typed` added somewhere, and nothing else changed.
-fn one_more(before: &[char], now: Option<&str>, typed: &str) -> bool {
-    let now: Vec<char> = now.unwrap_or_default().chars().collect();
-    let Some(c) = typed.chars().next() else {
-        return false;
-    };
-    now.len() == before.len() + 1
-        && (0..now.len())
-            .any(|i| now[i] == c && now[..i] == before[..i] && now[i + 1..] == before[i..])
+/// Where `typed` was added when `now` is `before` with that one character more and nothing else
+/// changed.
+fn added_at(before: &[char], now: Option<&str>, typed: char) -> Option<usize> {
+    let now: Vec<char> = now?.chars().collect();
+    if now.len() != before.len() + 1 {
+        return None;
+    }
+    (0..now.len())
+        .find(|&i| now[i] == typed && now[..i] == before[..i] && now[i + 1..] == before[i..])
+}
+
+/// Whether every character is one unit in UTF-16 too. Toolkits differ in how they count the others,
+/// so behind one of those a caret offset can mean another place.
+fn offsets_agree(chars: &[char]) -> bool {
+    chars.iter().all(|c| c.len_utf16() == 1)
+}
+
+/// What one key sent to a field did there.
+enum Landed {
+    /// The field holds the text with the character in its place.
+    Right,
+    /// The character stood somewhere else and was taken back: the field is as before.
+    TakenBack,
+    /// Something else, or the person took over.
+    Unclear,
 }
 
 /// One window of a background app, as [`background_windows`] reports it.
@@ -930,11 +954,105 @@ impl BackgroundInjector {
         }
     }
 
+    /// Puts the caret of `field` before character `at` and waits until it is there. False when it
+    /// reads elsewhere in the end. A field that does not say where its caret is gets the wait only.
+    fn place_caret(&self, field: &Element, at: usize) -> bool {
+        let t = self.tree();
+        let _: zbus::Result<bool> = t.bus.call(field, TEXT, "SetCaretOffset", &(at as i32,));
+        // What is read right away can still be the old place, or the same number from before.
+        thread::sleep(CARET_SETTLE);
+        self.caret_stays(field, at)
+    }
+
+    /// Whether the caret of `field` is read before character `at` several times in a row.
+    fn caret_stays(&self, field: &Element, at: usize) -> bool {
+        let mut row = 0;
+        let started = Instant::now();
+        loop {
+            match self.tree().caret(field) {
+                None => return true,
+                Some(caret) if caret == at => row += 1,
+                Some(_) => row = 0,
+            }
+            if row == CARET_READS {
+                return true;
+            }
+            if self.tripped() || started.elapsed() > VERIFY_WITHIN {
+                return false;
+            }
+            thread::sleep(VERIFY_POLL);
+        }
+    }
+
+    /// Waits until `field` holds `want`, and returns what it holds in the end. A busy app shows
+    /// the keys late: the wait starts anew whenever the field changes.
+    fn await_text(&self, field: &Element, want: &str, patience: Duration) -> Option<String> {
+        let begun = Instant::now();
+        let mut since = begun;
+        let mut now = None;
+        loop {
+            let read = self.tree().text(field);
+            if read != now {
+                since = Instant::now();
+                now = read;
+            }
+            if now.as_deref() == Some(want)
+                || self.tripped()
+                || since.elapsed() > patience
+                || begun.elapsed() > KEYS_WITHIN
+            {
+                return now;
+            }
+            thread::sleep(VERIFY_POLL);
+        }
+    }
+
+    /// Types `c` at `at` of a field that holds `chars` and looks where it went. One character
+    /// at another place is taken back, so that nothing is left behind.
+    fn send_one(
+        &self,
+        keys: &mut LinuxInjector,
+        field: &Element,
+        c: char,
+        chars: &[char],
+        at: usize,
+    ) -> Result<(Landed, Option<String>)> {
+        keys.inject(&Action::TypeText(c.to_string()))?;
+        let mut want: String = chars[..at].iter().collect();
+        want.push(c);
+        want.extend(&chars[at..]);
+        let now = self.await_text(field, &want, FIRST_KEY_WITHIN);
+        if now.as_deref() == Some(want.as_str()) {
+            return Ok((Landed::Right, now));
+        }
+        // In a field that was empty there is no other place.
+        let Some(i) = added_at(chars, now.as_deref(), c).filter(|_| !chars.is_empty()) else {
+            return Ok((Landed::Unclear, now));
+        };
+        // Backspace takes what stands before the caret: only where that is our character.
+        if self.tripped() || !offsets_agree(&chars[..i]) || !self.place_caret(field, i + 1) {
+            return Ok((Landed::Unclear, now));
+        }
+        keys.inject(&Action::Key {
+            key: "Backspace".to_string(),
+            modifiers: Modifiers::default(),
+        })?;
+        let before: String = chars.iter().collect();
+        let now = self.await_text(field, &before, VERIFY_WITHIN);
+        let landed = if now.as_deref() == Some(before.as_str()) {
+            Landed::TakenBack
+        } else {
+            Landed::Unclear
+        };
+        Ok((landed, now))
+    }
+
     /// Types `insert` at `start` of a field that holds `chars`, as key events sent to its window
     /// (Firefox takes these in the background, and no accessibility edit at all; measured).
-    /// The first character goes alone and has to show up in this field: keys that end up anywhere
-    /// else stop there. Returns what the field holds afterwards, and whether keys went out that were
-    /// not seen to be taken back: then text may be there although the field reads as before.
+    /// The first two characters go alone: the first has to show up in this field, so that keys that
+    /// end up anywhere else stop there, and the second shows that the caret stayed behind the first.
+    /// Returns what the field holds afterwards, and whether keys went out that were not seen to be
+    /// taken back: then text may be there although the field reads as before.
     fn send_text(
         &mut self,
         field: &Element,
@@ -954,72 +1072,66 @@ impl BackgroundInjector {
         }
         self.focusing(field);
         // Taking the focus puts the caret at the start of the field, whatever it was before.
-        let _: zbus::Result<bool> =
-            self.tree()
-                .bus
-                .call(field, TEXT, "SetCaretOffset", &(start as i32,));
-        let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
-        let first = insert.chars().next().map_or(0, char::len_utf8);
-        let mut now = None;
-        let mut keys_out = false;
-        for (part, upto) in [(&insert[..first], first), (&insert[first..], insert.len())] {
-            if part.is_empty() {
-                continue;
-            }
-            if self.tripped() {
-                break;
-            }
-            let sent = keys.inject(&Action::TypeText(part.to_string()));
-            keys_out = true;
-            if upto != first && sent.is_err() {
-                // Some of it stands in the field: typed again, it would be there twice.
-                return Err(Error::Unconfirmed(MISSING_TEXT));
-            }
-            sent?;
-            let mut want: String = chars[..start].iter().collect();
-            want.push_str(&insert[..upto]);
-            want.extend(&chars[start..]);
-            // A busy app shows the keys late: the wait starts anew whenever the field changes.
-            let patience = if upto == first {
-                FIRST_KEY_WITHIN
+        if !self.place_caret(field, start) {
+            return if self.tripped() {
+                Ok((self.tree().text(field), false))
             } else {
-                VERIFY_WITHIN
+                Err(Error::NeedsForeground(
+                    "the caret of this field does not stay in its place".to_string(),
+                ))
             };
-            let begun = Instant::now();
-            let mut since = begun;
+        }
+        let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
+        let mut holds = chars.to_vec();
+        let mut at = start;
+        let mut now = None;
+        let mut typed = 0;
+        for (n, c) in insert.chars().take(2).enumerate() {
+            if self.tripped() {
+                return Ok((now, n > 0));
+            }
+            let mut again = n > 0;
             loop {
-                let read = self.tree().text(field);
-                if read != now {
-                    since = Instant::now();
-                    now = read;
-                }
-                if now.as_deref() == Some(want.as_str()) {
-                    break;
-                }
-                if self.tripped() {
-                    return Ok((now, true));
-                }
-                if since.elapsed() > patience || begun.elapsed() > KEYS_WITHIN {
-                    // One character at another place in the field: taken back, so that nothing
-                    // is left behind and the step can still be done in the foreground.
-                    if upto == first && !chars.is_empty() && one_more(chars, now.as_deref(), part) {
-                        keys.inject(&Action::Key {
-                            key: "Backspace".to_string(),
-                            modifiers: Modifiers::default(),
-                        })?;
-                        thread::sleep(VERIFY_WITHIN);
-                        now = self.tree().text(field);
-                        // Seen to be as before: that one key left nothing.
-                        let before: String = chars.iter().collect();
-                        let gone = now.as_deref() == Some(before.as_str());
-                        return Ok((now, !gone));
+                let (landed, read) = match self.send_one(&mut keys, field, c, &holds, at) {
+                    // The first character stands in the field: typed again, it would be there twice.
+                    Err(_) if n > 0 => return Err(Error::Unconfirmed(MISSING_TEXT)),
+                    other => other?,
+                };
+                now = read;
+                match landed {
+                    Landed::Right => break,
+                    // The caret was moved after the first key: put back, once.
+                    Landed::TakenBack if again && self.place_caret(field, at) => {
+                        again = false;
                     }
-                    return Ok((now, true));
+                    Landed::TakenBack => return Ok((now, n > 0)),
+                    Landed::Unclear => return Ok((now, true)),
                 }
-                thread::sleep(VERIFY_POLL);
+            }
+            holds.insert(at, c);
+            at += 1;
+            typed += c.len_utf8();
+            // The next key goes out only once the caret stands behind this one.
+            if typed < insert.len()
+                && offsets_agree(&holds[..at])
+                && !self.caret_stays(field, at)
+                && !self.place_caret(field, at)
+            {
+                return Ok((now, true));
             }
         }
-        Ok((now, keys_out))
+        let rest = &insert[typed..];
+        if rest.is_empty() || self.tripped() {
+            return Ok((now, true));
+        }
+        if keys.inject(&Action::TypeText(rest.to_string())).is_err() {
+            // Some of it stands in the field: typed again, it would be there twice.
+            return Err(Error::Unconfirmed(MISSING_TEXT));
+        }
+        let mut want: String = holds[..at].iter().collect();
+        want.push_str(rest);
+        want.extend(&holds[at..]);
+        Ok((self.await_text(field, &want, VERIFY_WITHIN), true))
     }
 
     fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
@@ -1318,5 +1430,30 @@ impl ClickWatch {
         seen.0 = count;
         seen.1 = window.unwrap_or(0);
         (seen.0, seen.1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{added_at, offsets_agree};
+
+    #[test]
+    fn added_at_finds_one_added_character_only() {
+        let field: Vec<char> = "ab张".chars().collect();
+        assert_eq!(added_at(&field, Some("ab张c"), 'c'), Some(3));
+        assert_eq!(added_at(&field, Some("cab张"), 'c'), Some(0));
+        // Beside an equal one either place is the same text.
+        assert_eq!(added_at(&field, Some("abb张"), 'b'), Some(1));
+        assert_eq!(added_at(&field, Some("ab张"), 'c'), None);
+        assert_eq!(added_at(&field, Some("abc"), 'c'), None);
+        assert_eq!(added_at(&field, Some("xb张c"), 'c'), None);
+        assert_eq!(added_at(&field, None, 'c'), None);
+    }
+
+    #[test]
+    fn offsets_agree_up_to_a_character_of_two_units() {
+        assert!(offsets_agree(&['a', '张', 'é']));
+        assert!(!offsets_agree(&['a', '😀']));
+        assert!(offsets_agree(&[]));
     }
 }

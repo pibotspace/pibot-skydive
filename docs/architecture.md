@@ -112,7 +112,7 @@ not using, without changing the front app or moving the pointer.
 |---|---|---|
 | macOS | Accessibility on the window's own elements: press, show menu, increment / decrement, scroll to visible, focus, value writes | Synthetic mouse events never reach a background window. Shortcuts and menu commands need the foreground; apps that expose no elements (such as VS Code's editor) have no background path |
 | Windows | UI Automation patterns (Invoke, Toggle, Select, Expand, RangeValue, Scroll, Value); `EM_REPLACESEL` for RichEdit editors | Chromium-based apps come to the front on UIA actions, so in them only presses run in the background; context menus always need the foreground |
-| Linux | AT-SPI actions, Value, `Component.ScrollTo`, EditableText with read-back | Firefox web pages accept no accessibility text edits; the read-back detects it, and the text then goes as key events to that window alone. The first character has to show up in the field before the rest is sent |
+| Linux | AT-SPI actions, Value, `Component.ScrollTo`, EditableText with read-back | Firefox web pages accept no accessibility text edits; the read-back detects it, and the text then goes as key events to that window alone. The caret has to stay in its place, and the first two characters have to show up there one by one, before the rest is sent |
 
 - A step that can't be done in the background reports `needs foreground` before any input is
   sent. The host can then call `runBorrowedBatch`.
