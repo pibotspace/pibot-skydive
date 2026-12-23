@@ -897,6 +897,7 @@ impl BackgroundInjector {
             }
         };
         let mut now = reads(t);
+        let mut keys_out = false;
         if now.as_deref() == Some(value.as_str()) && !self.tripped() {
             // The edit changed nothing: a background Firefox page answers InsertText with
             // success and keeps its text (measured). The whole new text, once.
@@ -906,7 +907,9 @@ impl BackgroundInjector {
             now = reads(t);
         }
         if now.as_deref() == Some(value.as_str()) && n == 0 && !self.tripped() {
-            now = self.send_text(&field, insert, &chars, start)?;
+            let (read, out) = self.send_text(&field, insert, &chars, start)?;
+            now = read;
+            keys_out = out;
             // The person took over: the batch reports that, whatever is in the field by now.
             if self.tripped() {
                 return Ok(());
@@ -915,7 +918,7 @@ impl BackgroundInjector {
         match now {
             Some(got) if got == want || got == sent => Ok(()),
             // Still the text it had: nothing happened, so a borrowed step can do it.
-            Some(got) if got == value => Err(Error::NeedsForeground(
+            Some(got) if got == value && !keys_out => Err(Error::NeedsForeground(
                 "the field takes no text while its window is in the background".to_string(),
             )),
             // Deleting has nothing that could stand there twice.
@@ -929,15 +932,16 @@ impl BackgroundInjector {
 
     /// Types `insert` at `start` of a field that holds `chars`, as key events sent to its window
     /// (Firefox takes these in the background, and no accessibility edit at all; measured).
-    /// Returns what the field holds afterwards. The first character goes alone and has to show
-    /// up in this field: keys that end up anywhere else stop there.
+    /// The first character goes alone and has to show up in this field: keys that end up anywhere
+    /// else stop there. Returns what the field holds afterwards, and whether keys went out that were
+    /// not seen to be taken back: then text may be there although the field reads as before.
     fn send_text(
         &mut self,
         field: &Element,
         insert: &str,
         chars: &[char],
         start: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, bool)> {
         let insert = insert.replace("\r\n", "\n");
         let multi_line = has_state(&self.tree().states(field), STATE_MULTI_LINE);
         // Return in a one-line field may submit its form, and Tab leaves the field.
@@ -946,7 +950,7 @@ impl BackgroundInjector {
                 .chars()
                 .any(|c| c.is_control() && !(c == '\n' && multi_line))
         {
-            return Ok(self.tree().text(field));
+            return Ok((self.tree().text(field), false));
         }
         self.focusing(field);
         // Taking the focus puts the caret at the start of the field, whatever it was before.
@@ -957,6 +961,7 @@ impl BackgroundInjector {
         let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
         let first = insert.chars().next().map_or(0, char::len_utf8);
         let mut now = None;
+        let mut keys_out = false;
         for (part, upto) in [(&insert[..first], first), (&insert[first..], insert.len())] {
             if part.is_empty() {
                 continue;
@@ -965,6 +970,7 @@ impl BackgroundInjector {
                 break;
             }
             let sent = keys.inject(&Action::TypeText(part.to_string()));
+            keys_out = true;
             if upto != first && sent.is_err() {
                 // Some of it stands in the field: typed again, it would be there twice.
                 return Err(Error::Unconfirmed(MISSING_TEXT));
@@ -991,7 +997,7 @@ impl BackgroundInjector {
                     break;
                 }
                 if self.tripped() {
-                    return Ok(now);
+                    return Ok((now, true));
                 }
                 if since.elapsed() > patience || begun.elapsed() > KEYS_WITHIN {
                     // One character at another place in the field: taken back, so that nothing
@@ -1003,13 +1009,17 @@ impl BackgroundInjector {
                         })?;
                         thread::sleep(VERIFY_WITHIN);
                         now = self.tree().text(field);
+                        // Seen to be as before: that one key left nothing.
+                        let before: String = chars.iter().collect();
+                        let gone = now.as_deref() == Some(before.as_str());
+                        return Ok((now, !gone));
                     }
-                    return Ok(now);
+                    return Ok((now, true));
                 }
                 thread::sleep(VERIFY_POLL);
             }
         }
-        Ok(now)
+        Ok((now, keys_out))
     }
 
     fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
