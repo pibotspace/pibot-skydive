@@ -1,6 +1,6 @@
 # PiBot Skydive
 
-**Pi Bot 电脑操作底下的原生实时层。** 人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心加 Node-API 绑定，支持 macOS、Windows 和 Linux（X11）。
+**给会操作电脑的智能体用的原生实时层。** 人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心支持 macOS、Windows 和 Linux（X11）；Rust 和 Node.js 可以直接用，其他语言通过一个很小的 JSON 桥接程序接入。它为 Pi Bot 而写，但不依赖 Pi Bot。
 
 [English](README.md) · [中文](README.zh-CN.md)
 
@@ -18,19 +18,68 @@
 | 后台操作与借用前台 | ✓ | ✓ UI Automation | ✓ AT-SPI |
 | 实时采流 | ✓ ScreenCaptureKit | ✓ 按窗口 | ✓ 按窗口 |
 
-真实应用测试（`scripts/app-matrix.mjs`）：macOS 上的 Safari、Chromium 和文本编辑；Windows 11 上的 Edge 和记事本（24/24）；Ubuntu 上的 Firefox 和 GNOME 文本编辑器（25/25），每项都有别的窗口挡在目标前面。Pi Bot 在 Wayland 下不提供电脑操作。
+真实应用测试（`scripts/app-matrix.mjs`）：macOS 上的 Safari、Chromium 和文本编辑；Windows 11 上的 Edge 和记事本（24/24）；Ubuntu 上的 Firefox 和 GNOME 文本编辑器（25/25），每项都有别的窗口挡在目标前面。不支持 Wayland。
 
-## Pi Bot 怎么用它
+## 在你的项目里使用
 
-Pi Bot 在 Electron 的 UtilityProcess 里加载这个模块（打包版是应用里的 `native/input-guard.node`，开发版用 `PIBOT_INPUT_GUARD_MODULE` 指定），所以权限仍然记在 Pi Bot.app 名下，原生代码崩溃也不会拖垮应用。无障碍树和元素操作仍由 Pi Bot 的无障碍驱动负责，本引擎只补上必须实时的部分。没有这个模块时，Pi Bot 照常走现有路径。
+| 你的宿主程序用什么写 | 接入方式 |
+|---|---|
+| Rust | 直接用 `skydive-core`，不需要 Node |
+| JavaScript 或 TypeScript（Node.js、Electron） | `skydive.node` 模块 |
+| Python、Go、Swift、C#、Java 等其他语言 | [`examples/bridge.mjs`](examples/bridge.mjs)，一个按行收发 JSON 的子进程，需要 Node.js |
+
+目前没有发布到 crates.io 或 npm，也没有编译好的模块；1.0 之前接口还可能变。请从源码编译，并固定到某个提交。需要 Rust 1.85 或更新版本。
+
+```bash
+cargo build --release -p skydive-napi
+cp target/release/libskydive_napi.dylib skydive.node    # macOS
+cp target/release/libskydive_napi.so skydive.node       # Linux
+copy target\release\skydive_napi.dll skydive.node       # Windows
+```
+
+### Rust
+
+```toml
+[dependencies]
+skydive-core = { git = "https://github.com/pibotspace/pibot-skydive", rev = "<提交号>" }
+```
+
+[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) 是一个完整的程序，包含监听、熔断、授权、动作批和报告。运行：`cargo run -p skydive-core --example guarded_batch`。
+
+### Node.js 和 Electron
+
+用 `require` 加载 `skydive.node`，接口见下面的 [JavaScript 接口](#javascript-接口)。在 Electron 里请放进 UtilityProcess，不要放在主进程。
+
+### 其他语言
+
+把桥接程序作为子进程启动，往它的标准输入每行写一个请求，从标准输出每行读一个回答：
 
 ```
-Pi Bot（Electron 主进程 / brain）
-  ├── 无障碍驱动           ──▶ 无障碍树、元素操作、菜单
-  └── skydive（UtilityProcess + napi-rs）
-        ├── input_guard    ──▶ 输入监听、打标注入、熔断、后台动作批
-        └── capture        ──▶ 按窗口实时采流、帧差
+→ {"id":1,"method":"start"}
+← {"id":1,"result":null}
+→ {"id":2,"method":"setGrantedPids","params":[[4242]]}
+← {"id":2,"result":null}
+→ {"id":3,"method":"runBatch","params":[[{"type":"click","x":100,"y":200}]]}
+← {"id":3,"result":{"executed":1,"total":1,"outcome":"completed"}}
 ```
+
+方法和参数与 JavaScript 接口相同，动作直接写成 JSON 数组。请求可以同时进行，所以动作批还在跑时可以用 `trip` 让它停下；回答按 `id` 对应。标准输入一关闭，引擎就停止。[`client.py`](examples/client.py) 是只用 Python 标准库写的客户端，很容易改写成别的语言：
+
+```bash
+python3 examples/client.py path/to/skydive.node
+```
+
+桥接程序包含输入和后台窗口操作。实时采流目前只能从 Rust 和 Node.js 使用。
+
+### 宿主程序要负责的事
+
+- **授权应用。** 引擎一开始没有任何授权，一律拒绝。只传入用户允许的进程。引擎不会去问用户，征求同意是宿主的事。
+- **该停就停。** 收到 `tripped` 后，不要自己调用 `reset()` 接着做：用户已经接手了。等用户交还控制再重新武装。
+- **看报告，也看结果。** `completed` 只表示事件已送达，不代表应用做到了你要的事。告诉用户“完成”之前，先看一眼窗口。
+- **报上自己的浮层。** 把你自己的光标、高亮框窗口的进程号传进来，否则它们会被当成挡住目标的窗口。
+- **放在单独的进程里，** 原生代码崩溃就不会拖垮你的应用。
+- **注意 macOS 权限。** “输入监控”“辅助功能”和“屏幕录制”通常记在启动这个进程的应用名下：打包后是你的应用，开发时是终端。见[权限](docs/architecture.zh-CN.md#权限)。
+- **坐标别用错。** macOS 用全局逻辑点，Windows 和 X11 用虚拟桌面的物理像素。
 
 ## JavaScript 接口
 
@@ -84,6 +133,18 @@ JPEG 编码用的是 [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder)，�
 
 动作与报告格式、权限缺失时的回退规则见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)。
 
+## 宿主示例：Pi Bot
+
+Pi Bot 在 Electron 的 UtilityProcess 里加载这个模块（打包版是应用里的 `native/input-guard.node`，开发版用 `PIBOT_INPUT_GUARD_MODULE` 指定），所以权限仍然记在 Pi Bot.app 名下，原生代码崩溃也不会拖垮应用。无障碍树和元素操作仍由 Pi Bot 的无障碍驱动负责，本引擎只补上必须实时的部分。没有这个模块时，Pi Bot 照常走现有路径。
+
+```
+Pi Bot（Electron 主进程 / brain）
+  ├── 无障碍驱动           ──▶ 无障碍树、元素操作、菜单
+  └── skydive（UtilityProcess + napi-rs）
+        ├── input_guard    ──▶ 输入监听、打标注入、熔断、后台动作批
+        └── capture        ──▶ 按窗口实时采流、帧差
+```
+
 ## 构建与检查
 
 ```bash
@@ -104,7 +165,8 @@ macOS 端到端测试需要给终端授予“输入监控”；在 macOS 27.3 �
 ```
 crates/skydive-core/   Rust 核心：input_guard（熔断、仲裁、注入、后台操作、安全探针）、
                        capture（采流、帧差、最新帧）、protocol
-crates/skydive-napi/   Pi Bot 加载的 Node-API 绑定
+crates/skydive-napi/   Node-API 绑定（skydive.node）
+examples/              供其他语言使用的 JSON 桥接程序、Python 客户端
 scripts/               检查脚本、真实应用测试、虚拟机工具、演示
 bench/suite/           电脑操作智能体的桌面任务集
 docs/                  架构文档和桌面任务集（中英文）

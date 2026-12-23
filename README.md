@@ -1,9 +1,10 @@
 # PiBot Skydive
 
-**The native real-time layer under Pi Bot's computer use.** It hands control back the moment
+**A native real-time layer for agents that operate a computer.** It hands control back the moment
 the person touches the mouse or keyboard, injects tagged input at native speed with safety checks
 before every event, works in background windows without taking the desktop, and streams only the
-windows the person granted. Rust core, Node-API binding, macOS, Windows and Linux (X11).
+windows the person granted. Rust core for macOS, Windows and Linux (X11), usable from Rust, Node.js
+and, over a small JSON bridge, any other language. Built for Pi Bot; nothing in it depends on Pi Bot.
 
 [English](README.md) · [中文](README.zh-CN.md)
 
@@ -31,24 +32,84 @@ windows the person granted. Rust core, Node-API binding, macOS, Windows and Linu
 
 Real-app checks (`scripts/app-matrix.mjs`): Safari, Chromium and TextEdit on macOS; Edge and
 Notepad on Windows 11 (24/24); Firefox and GNOME Text Editor on Ubuntu (25/25), each with another
-window covering the target. Pi Bot doesn't
-offer computer use on Wayland.
+window covering the target. Wayland is not supported.
 
-## How Pi Bot uses it
+## Use it in your project
 
-Pi Bot loads the module (`native/input-guard.node` in the app bundle; `PIBOT_INPUT_GUARD_MODULE`
-in development builds) in an Electron UtilityProcess, so permissions stay with Pi Bot.app and a
-native crash can't take the app down. Accessibility trees and element actions stay with
-Pi Bot's accessibility driver; this engine adds what has to be real-time. Without the module, Pi Bot keeps
-working on its existing paths.
+| Your host is written in | Entry point |
+|---|---|
+| Rust | the `skydive-core` crate, no Node involved |
+| JavaScript or TypeScript (Node.js, Electron) | the `skydive.node` module |
+| Python, Go, Swift, C#, Java, anything else | [`examples/bridge.mjs`](examples/bridge.mjs), a child process that speaks JSON lines; needs Node.js |
+
+There are no packages on crates.io or npm and no prebuilt modules yet, and the API can still change
+before 1.0: build from source and pin a commit. Rust 1.85 or newer is needed.
+
+```bash
+cargo build --release -p skydive-napi
+cp target/release/libskydive_napi.dylib skydive.node    # macOS
+cp target/release/libskydive_napi.so skydive.node       # Linux
+copy target\release\skydive_napi.dll skydive.node       # Windows
+```
+
+### Rust
+
+```toml
+[dependencies]
+skydive-core = { git = "https://github.com/pibotspace/pibot-skydive", rev = "<commit>" }
+```
+
+[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) is a complete program: listener,
+fuse, grants, a batch and its report. Run it with
+`cargo run -p skydive-core --example guarded_batch`.
+
+### Node.js and Electron
+
+Load `skydive.node` with `require`; the calls are listed under [JavaScript API](#javascript-api). In
+Electron, load it in a UtilityProcess rather than in the main process.
+
+### Any other language
+
+Start the bridge as a child process, write one request per line to its stdin and read one answer
+per line from its stdout:
 
 ```
-Pi Bot (Electron main / brain)
-  ├── accessibility driver ──▶ accessibility trees, element actions, menus
-  └── skydive (UtilityProcess + napi-rs)
-        ├── input_guard    ──▶ input listening, tagged injection, fuse, background batches
-        └── capture        ──▶ live per-window streams, frame diffs
+→ {"id":1,"method":"start"}
+← {"id":1,"result":null}
+→ {"id":2,"method":"setGrantedPids","params":[[4242]]}
+← {"id":2,"result":null}
+→ {"id":3,"method":"runBatch","params":[[{"type":"click","x":100,"y":200}]]}
+← {"id":3,"result":{"executed":1,"total":1,"outcome":"completed"}}
 ```
+
+Methods and parameters are those of the JavaScript API, with actions as a JSON array. Requests run
+side by side, so `trip` stops a batch that is still running; match answers by `id`. The engine
+stops when stdin closes. [`client.py`](examples/client.py) is a client in plain Python that ports
+easily:
+
+```bash
+python3 examples/client.py path/to/skydive.node
+```
+
+The bridge covers input and background windows. Live capture is available from Rust and Node.js
+only.
+
+### What the host has to do
+
+- **Grant apps.** The engine starts with no grants and refuses everything. Pass only the processes
+  the person allowed. The engine asks nobody: approvals are the host's job.
+- **Stop when told.** After `tripped`, don't call `reset()` on your own to carry on: the person has
+  taken over. Re-arm when they hand control back.
+- **Read the report.** `completed` means the events were delivered, not that the app did what you
+  wanted. Look at the window before you tell the person it is done.
+- **Name your overlays.** Pass the pids of your own cursor or highlight windows, or they count as
+  windows covering the target.
+- **Keep it in its own process,** so that a native crash can't take your app down.
+- **Mind the macOS permissions.** Input Monitoring, Accessibility and Screen Recording normally
+  belong to the app that starts the process: your app when it is packaged, the terminal while you
+  develop. See [Permissions](docs/architecture.md#permissions).
+- **Use the right coordinates.** Global logical points on macOS, physical virtual-desktop pixels on
+  Windows and X11.
 
 ## JavaScript API
 
@@ -106,6 +167,22 @@ on the work of the Independent JPEG Group.
 
 Actions, reports and permission fallbacks: [docs/architecture.md](docs/architecture.md).
 
+## An example host: Pi Bot
+
+Pi Bot loads the module (`native/input-guard.node` in the app bundle; `PIBOT_INPUT_GUARD_MODULE`
+in development builds) in an Electron UtilityProcess, so permissions stay with Pi Bot.app and a
+native crash can't take the app down. Accessibility trees and element actions stay with
+Pi Bot's accessibility driver; this engine adds what has to be real-time. Without the module, Pi Bot keeps
+working on its existing paths.
+
+```
+Pi Bot (Electron main / brain)
+  ├── accessibility driver ──▶ accessibility trees, element actions, menus
+  └── skydive (UtilityProcess + napi-rs)
+        ├── input_guard    ──▶ input listening, tagged injection, fuse, background batches
+        └── capture        ──▶ live per-window streams, frame diffs
+```
+
 ## Build and check
 
 ```bash
@@ -129,7 +206,8 @@ The macOS end-to-end tests need Input Monitoring for the terminal, and on macOS 
 ```
 crates/skydive-core/   Rust core: input_guard (fuse, arbiter, injectors, background, safety
                        probes), capture (streams, diffs, latest frame), protocol
-crates/skydive-napi/   Node-API binding loaded by Pi Bot
+crates/skydive-napi/   Node-API binding (skydive.node)
+examples/              JSON bridge for other languages, Python client
 scripts/               checks, real-app matrix, VM helpers, demo
 bench/suite/           desktop task suite for computer-use agents
 docs/                  architecture and task suite (English and Chinese)
