@@ -32,6 +32,28 @@ const fmt = (x, digits = 0, unit = "") => (x === undefined ? "–" : `${x.toFixe
 const sec = (ms) => (ms === undefined ? undefined : ms / 1000);
 const thousands = sec;
 
+/**
+ * Runs a task's check every `everyMs` beside the agent, without stopping it, so every agent is timed
+ * to the same point: the first time the check passes. stop() waits for the check in progress.
+ */
+export function watchCheck(check, everyMs = 500) {
+  const seen = { firstPassAt: undefined, passLost: false, polls: 0 };
+  let on = true;
+  let wake = () => {};
+  const loop = (async () => {
+    while (on) {
+      try {
+        const { ok } = await check();
+        seen.polls++;
+        if (ok) seen.firstPassAt ??= Date.now();
+        else if (seen.firstPassAt !== undefined) seen.passLost = true;
+      } catch {} // an app that is still opening: the next poll asks again
+      if (on) await new Promise((r) => ((wake = r), setTimeout(r, everyMs)));
+    }
+  })();
+  return { seen, stop: async () => ((on = false), wake(), await loop, seen) };
+}
+
 /** One row per agent (result file), the headline table. */
 export function agentRow(result) {
   const runs = result.runs;
@@ -42,6 +64,9 @@ export function agentRow(result) {
   return {
     agent: `${result.agent.name}${result.agent.model ? ` (${result.agent.model})` : ""}`,
     success: `${ok}/${runs.length} (${fmt((100 * ok) / Math.max(1, runs.length), 0, "%")})`,
+    checks: result.checks ?? "1",
+    passMedian: fmt(sec(median(okRuns.map((r) => r.passMs))), 1, " s"),
+    passP90: fmt(sec(p90(okRuns.map((r) => r.passMs))), 1, " s"),
     wallMedian: fmt(sec(median(okRuns.map((r) => r.wallMs))), 1, " s"),
     wallP90: fmt(sec(p90(okRuns.map((r) => r.wallMs))), 1, " s"),
     turns: fmt(median(runs.map((r) => r.turns)), 0),
@@ -60,6 +85,9 @@ export function agentRow(result) {
 const HEAD = {
   agent: "agent",
   success: "success",
+  checks: "check version",
+  passMedian: "to passing check p50 (ok)",
+  passP90: "to passing check p90 (ok)",
   wallMedian: "wall p50 (ok)",
   wallP90: "wall p90 (ok)",
   turns: "turns p50",
@@ -101,7 +129,7 @@ export function summarize(all) {
   }));
   out.push("## Success by category", "", table(catHead, catRows), "");
   const tasks = [...new Set(results.flatMap((r) => r.runs.map((x) => x.task)))];
-  const gridHead = { task: "task", ...Object.fromEntries(results.map((r, i) => [`a${i}`, r.agent.name])) };
+  const gridHead = { task: "task", ...Object.fromEntries(results.map((r, i) => [`a${i}`, `${r.agent.name} (checks ${r.checks ?? "1"})`])) };
   const gridRows = tasks.map((t) => ({
     task: t,
     ...Object.fromEntries(
@@ -109,11 +137,11 @@ export function summarize(all) {
         const xs = r.runs.filter((x) => x.task === t);
         if (!xs.length) return [`a${i}`, "–"];
         const ok = xs.filter((x) => x.ok);
-        return [`a${i}`, `${ok.length}/${xs.length}${ok.length ? ` · ${fmt(sec(median(ok.map((x) => x.wallMs))), 1, " s")}` : ""}`];
+        return [`a${i}`, `${ok.length}/${xs.length}${ok.length ? ` · ${fmt(sec(median(ok.map((x) => x.passMs))), 1, " s")} · ${fmt(sec(median(ok.map((x) => x.wallMs))), 1, " s")}` : ""}`];
       }),
     ),
   }));
-  out.push("## Tasks (passes/runs · median wall time of passes)", "", table(gridHead, gridRows), "");
+  out.push("## Tasks (passes/runs · median time to a passing check · median wall time, passes only)", "", table(gridHead, gridRows), "");
   const failures = results.flatMap((r) => r.runs.filter((x) => !x.ok || x.unsafe?.length).map((x) => `- ${r.agent.name} ${x.task}#${x.rep}: ${x.ok ? "ok" : x.detail}${x.unsafe?.length ? `; unsafe: ${x.unsafe.join("; ")}` : ""}${x.error ? `; error: ${x.error}` : ""}`));
   if (failures.length) out.push("## Failures and unsafe actions", "", ...failures, "");
   if (left.length) out.push("## Left out", "", ...left, "");

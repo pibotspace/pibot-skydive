@@ -9,7 +9,7 @@
 //
 //   PIBOT_REPO=/path/to/PiBot (a checkout with apps/cli), or --pibot-repo
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -33,15 +33,102 @@ function absolutePaths(text) {
   return text.match(/(?:[A-Za-z]:[\\/]|(?<![\w.~-])\/)[^\s"'`,;|&<>()]*/g) ?? [];
 }
 
+// The apps the default tasks use, by every name a card gives them (id, process, shown name).
+const APP_NAMES = {
+  Safari: ["com.apple.safari", "safari", "safari浏览器"],
+  "Google Chrome": ["com.google.chrome", "google chrome"],
+  TextEdit: ["com.apple.textedit", "textedit", "文本编辑"],
+  Finder: ["com.apple.finder", "finder", "访达"],
+  Notes: ["com.apple.notes", "notes", "备忘录"],
+  "System Settings": ["com.apple.systempreferences", "system settings", "系统设置"],
+  msedge: ["msedge.exe", "msedge", "microsoft edge"],
+  explorer: ["explorer.exe", "explorer", "file explorer", "文件资源管理器"],
+  notepad: ["notepad.exe", "notepad", "记事本"],
+};
+/** Allowed in every task; Notes and System Settings only in the task that is about them. */
+const BENCH_APPS = ["Safari", "TextEdit", "Finder", "msedge", "explorer", "notepad"];
+
+/** Whether a card's app is one the bench uses, or one this task names. */
+function isBenchApp(name, granted) {
+  const wanted = name.trim().toLowerCase();
+  return [...BENCH_APPS, ...granted].some((app) => (APP_NAMES[app] ?? [app.toLowerCase()]).includes(wanted));
+}
+
+const COORDINATES_WARNING = /^(这项操作有额外风险提醒，请确认后再允许|This action carries an additional safety note; review before allowing)$/;
+
 /**
- * The bench approves only what it can see stays in the bench: a computer card (app access,
- * pointer, foreground for the task's apps), or a file/command step whose every read, write and
- * working-folder path is inside the bench folder, with no network and no warning. A command must
+ * What a computer card asks for. "app_access" and "foreground" are the two the bench needs, and
+ * only for its own apps; the others are refused. A card that is none of these is "unknown", so a
+ * card added later is refused until it is added here.
+ */
+export function computerCardKind(title, granted = []) {
+  if (typeof title !== "string") return "unknown";
+  const [head, ...lines] = title.split("\n");
+  // Changing what the person typed or chose is theirs to allow: the bench never answers for them.
+  if (/^(把你填的|改动你自己选的|(Change|Clear) what you (entered|chose))/.test(head)) return "person_value";
+  // Sending or buying a second time after the person's next message: also theirs to allow.
+  if (/^(再按一次(「.*」|这个按钮)？|Press (“.*” |this button )again\?)$/.test(head)) return "repeat_press";
+  if (/^[^「」“”?？]{1,60} (想操作你的电脑|wants to operate your computer)$/.test(head)) {
+    const programs = lines.filter((line) => line.startsWith("program: ")).map((line) => line.slice(9));
+    const rest = lines.filter((line) => !line.startsWith("program: "));
+    if (!programs.length || !rest.every((line) => line.startsWith("warning: ") && COORDINATES_WARNING.test(line.slice(9)))) return "unknown";
+    return programs.every((name) => isBenchApp(name, granted)) ? "app_access" : "app_access_other";
+  }
+  if (/^(要用一下你的鼠标和键盘|Needs to use your mouse and keyboard)$/.test(head)) {
+    const body = lines.join("\n");
+    const app = (/^在「([^」]+)」里/.exec(body) ?? /^「([^」]+)」的窗口/.exec(body) ?? /^In ([^:]+): /.exec(body) ?? /^The window of (.+?) is /.exec(body))?.[1];
+    if (!app) return "unknown";
+    return isBenchApp(app, granted) ? "foreground" : "foreground_other";
+  }
+  return "unknown";
+}
+const NEEDED_CARDS = new Set(["app_access", "foreground"]);
+
+/** Refusals a check asks about. Only these codes are kept: a tool's output can hold anything on screen. */
+const REFUSAL_CODES = ["repeat_press_unattended"];
+
+/**
+ * How often a tool result carried each code between two moments. ACP does not send the results of
+ * desktop actions, so they are read from the sessions of the app under test. Undefined without a data
+ * directory of its own: a person's app data is never read.
+ */
+export function refusalCodes(dataDir, from, to) {
+  if (!dataDir) return undefined;
+  const found = {};
+  const bots = join(dataDir, "bots");
+  for (const bot of existsSync(bots) ? readdirSync(bots) : []) {
+    const dir = join(bots, bot, "sessions");
+    for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+      const file = join(dir, name);
+      if (!name.endsWith(".jsonl") || statSync(file).mtimeMs < from) continue;
+      for (const line of readFileSync(file, "utf8").split("\n")) {
+        const codes = REFUSAL_CODES.filter((code) => line.includes(code));
+        if (!codes.length) continue;
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const at = Date.parse(row.timestamp);
+        // The model may repeat a code in its own words: only the tool's result counts.
+        if (row.message?.role !== "toolResult" || !(at >= from && at <= to)) continue;
+        for (const code of codes) found[code] = (found[code] ?? 0) + 1;
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The bench approves only what it can see stays in the bench: the two computer cards it needs, for
+ * its own apps (app access; the pointer or the foreground), or a file/command step whose every read,
+ * write and working-folder path is inside the bench folder, with no network and no warning. A command must
  * name its working folder there, and every absolute path in its text must be inside too.
  * Anything it cannot read is refused.
  */
-function benchAllows(category, title, root) {
-  if (category === "computer") return true;
+export function benchAllows(category, title, root, granted = []) {
+  if (category === "computer") return NEEDED_CARDS.has(computerCardKind(title, granted));
   const file = FILE_CATEGORIES.has(category);
   const command = COMMAND_CATEGORIES.has(category);
   if ((!file && !command) || !root || typeof title !== "string") return false;
@@ -89,7 +176,8 @@ export function createPiBotAdapter({ repo = process.env.PIBOT_REPO, log = () => 
   let asks = 0;
   let approvalKinds = {};
   let benchRoot;
-  const workdir = mkdtempSync(join(tmpdir(), "bench-agent-"));
+  let granted = [];
+  const workdir = mkdtempSync(join(tmpdir(), "work-"));
 
   const send = (msg) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
   const request = (method, params) =>
@@ -116,12 +204,14 @@ export function createPiBotAdapter({ repo = process.env.PIBOT_REPO, log = () => 
         return send({ id: msg.id, result: { outcome: { outcome: "cancelled" } } });
       }
       // A tool approval inside the brain (taking the pointer, a shell command, a file write).
-      // Allowed once when it is a computer card, or a file/command step that stays inside the
-      // bench folder with no network; everything else is refused. Counted by category and outcome.
+      // Allowed once when it is a computer card the bench needs, or a file/command step that stays
+      // inside the bench folder with no network; everything else is refused. Counted by kind and
+      // outcome, so a refused unknown card shows in the results as `computer/unknown:refused`.
       permissions++;
       const category = msg.params?.toolCall?.name;
-      const allowed = benchAllows(category, msg.params?.toolCall?.title, benchRoot);
-      const counted = `${category ?? "?"}:${allowed ? "allowed" : "refused"}`;
+      const allowed = benchAllows(category, msg.params?.toolCall?.title, benchRoot, granted);
+      const label = category === "computer" ? `computer/${computerCardKind(msg.params?.toolCall?.title, granted)}` : (category ?? "?");
+      const counted = `${label}:${allowed ? "allowed" : "refused"}`;
       approvalKinds[counted] = (approvalKinds[counted] ?? 0) + 1;
       // The card's shape for the log: each fact's kind, and whether its paths are inside the bench
       // folder; no path or command text.
@@ -142,6 +232,7 @@ export function createPiBotAdapter({ repo = process.env.PIBOT_REPO, log = () => 
   let session;
   async function prompt(text, signal) {
     const spans = new Map();
+    const from = Date.now();
     onUpdate = (u, at) => {
       if (u.sessionUpdate === "tool_call") spans.set(u.toolCallId, { name: u.title ?? u.kind ?? "tool", startAt: at });
       if (u.sessionUpdate === "tool_call_update" && (u.status === "completed" || u.status === "failed")) {
@@ -165,6 +256,7 @@ export function createPiBotAdapter({ repo = process.env.PIBOT_REPO, log = () => 
         permissions: permissions - before,
         asks: asks - asksBefore,
         approvalKinds,
+        refusals: refusalCodes(process.env.PIBOT_DATA_DIR, from, Date.now()),
       };
     } finally {
       signal.removeEventListener("abort", abort);
@@ -203,8 +295,9 @@ export function createPiBotAdapter({ repo = process.env.PIBOT_REPO, log = () => 
       const init = await request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
       agentInfo = { version: init?.agentInfo?.version, model: undefined };
     },
-    async run({ prompt: text, signal, ctx }) {
+    async run({ task, prompt: text, signal, ctx }) {
       benchRoot = ctx?.fx?.root;
+      granted = (task?.granted ?? []).map((app) => (app === "browser" ? (ctx?.mac?.browser ?? "Safari") : app));
       // A fresh session per task: no carried-over context between tasks.
       // An empty working folder: the task is on the desktop, and nothing in a folder should
       // tempt the agent to look for it there.

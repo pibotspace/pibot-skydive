@@ -53,6 +53,10 @@ export function mergeTraces(a = {}, b = {}) {
         ? { input: add(a.tokens?.input, b.tokens?.input), output: add(a.tokens?.output, b.tokens?.output), cacheRead: add(a.tokens?.cacheRead, b.tokens?.cacheRead) }
         : undefined,
     toolSpans: [...(a.toolSpans ?? []), ...(b.toolSpans ?? [])],
+    permissions: add(a.permissions, b.permissions),
+    asks: add(a.asks, b.asks),
+    approvalKinds: (a.approvalKinds || b.approvalKinds) && Object.entries(b.approvalKinds ?? {}).reduce((all, [kind, n]) => ({ ...all, [kind]: (all[kind] ?? 0) + n }), { ...a.approvalKinds }),
+    refusals: (a.refusals || b.refusals) && Object.entries(b.refusals ?? {}).reduce((all, [code, n]) => ({ ...all, [code]: (all[code] ?? 0) + n }), { ...a.refusals }),
     error: b.error ?? a.error,
   };
 }
