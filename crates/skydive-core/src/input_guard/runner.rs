@@ -74,8 +74,11 @@ fn run_actions<I: Injector + ?Sized>(
                 };
             }
         } else if let Err(error) = injector.inject(action) {
+            // Text that was sent but not seen to arrive did run: a host that takes 0 for "nothing
+            // reached the app" would send it again.
+            let sent = matches!(error, crate::Error::Unconfirmed(_));
             return BatchReport {
-                executed: index,
+                executed: index + usize::from(sent),
                 total: actions.len(),
                 outcome: BatchOutcome::Failed { index, error },
             };

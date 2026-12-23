@@ -78,6 +78,13 @@ extern "C" {
         attribute: &CFString,
         value: *mut *mut CFType,
     ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: &CFType,
+        attribute: &CFString,
+        parameter: &CFType,
+        value: *mut *mut CFType,
+    ) -> i32;
+    fn AXValueCreate(value_type: u32, value: *const c_void) -> *mut CFType;
     fn AXValueGetValue(value: &CFType, value_type: u32, out: *mut c_void) -> u8;
     fn AXUIElementSetMessagingTimeout(element: &CFType, timeout_seconds: f32) -> i32;
     fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16;
@@ -102,7 +109,7 @@ const SECURE_PARENT_DEPTH: usize = 4;
 const AX_VALUE_CG_POINT: u32 = 1;
 const AX_VALUE_CG_SIZE: u32 = 2;
 const AX_VALUE_CF_RANGE: u32 = 4;
-/// Short: the mark is read while waiting for a paste, and a slow answer only means waiting the
+/// Short: the field is read while waiting for a paste, and a slow answer only means waiting the
 /// fixed time instead.
 const FOCUS_MARK_TIMEOUT_SECONDS: f32 = 0.1;
 /// How long a pointer step waits to learn which element is at a point; no answer refuses it.
@@ -299,15 +306,22 @@ fn focus_is_secure() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FocusMark {
     /// Selection start and length.
-    range: Option<(isize, isize)>,
+    pub(crate) range: Option<(isize, isize)>,
     /// Character count.
-    count: Option<i64>,
+    pub(crate) count: Option<i64>,
 }
 
-/// The front app's focused element's [`FocusMark`]; `None` when there is no readable focused
-/// element or it reports neither. A paste moves the selection, so a change shows that the app
-/// has handled it (and read the pasteboard).
-pub(crate) fn focus_mark() -> Option<FocusMark> {
+/// What the focused field shows of a line that is being pasted into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusText {
+    pub(crate) mark: FocusMark,
+    /// Whether the text right before the selection is the line; `None` when the field cannot say.
+    pub(crate) holds_line: Option<bool>,
+}
+
+/// The front app's focused element's [`FocusText`] for `line`; `None` when there is no readable
+/// focused element or it reports neither a selection nor a length.
+pub(crate) fn focus_text(line: &str) -> Option<FocusText> {
     let pid = focused_app_pid()?;
     // SAFETY: returns a +1 AXUIElement (or null), taken over by `from_raw`.
     let app = NonNull::new(unsafe { AXUIElementCreateApplication(pid) })
@@ -332,7 +346,51 @@ pub(crate) fn focus_mark() -> Option<FocusMark> {
     let count = ax_attribute(&field, "AXNumberOfCharacters")
         .and_then(|v| v.downcast::<CFNumber>().ok())
         .and_then(|n| n.as_i64());
-    (range.is_some() || count.is_some()).then_some(FocusMark { range, count })
+    let holds_line = range.and_then(|(start, _)| {
+        let length = isize::try_from(line.encode_utf16().count()).ok()?;
+        if start < length {
+            return Some(false);
+        }
+        let before = CfRange {
+            location: start - length,
+            length,
+        };
+        Some(same_line(&ax_string_for_range(&field, before)?, line))
+    });
+    (range.is_some() || count.is_some()).then_some(FocusText {
+        mark: FocusMark { range, count },
+        holds_line,
+    })
+}
+
+/// Web editors store some of the spaces typed into them as no-break spaces.
+fn same_line(shown: &str, line: &str) -> bool {
+    let plain = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    shown.chars().map(plain).eq(line.chars().map(plain))
+}
+
+fn ax_string_for_range(element: &CFType, range: CfRange) -> Option<String> {
+    // SAFETY: `range` is a CFRange, as this value type says; the +1 result is taken over.
+    let range = NonNull::new(unsafe {
+        AXValueCreate(AX_VALUE_CF_RANGE, (&range as *const CfRange).cast())
+    })
+    .map(|v| unsafe { CFRetained::from_raw(v) })?;
+    let mut value: *mut CFType = ptr::null_mut();
+    // SAFETY: live objects and a valid out pointer; on success the value is returned +1.
+    let err = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            element,
+            &CFString::from_static_str("AXStringForRange"),
+            &range,
+            &mut value,
+        )
+    };
+    if err != AX_SUCCESS {
+        return None;
+    }
+    // SAFETY: see above.
+    let value = NonNull::new(value).map(|v| unsafe { CFRetained::from_raw(v) })?;
+    value.downcast::<CFString>().ok().map(|s| s.to_string())
 }
 
 /// Whether the front app's focused element takes text. `Some(false)` only when the app names a

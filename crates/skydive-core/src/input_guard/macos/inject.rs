@@ -7,18 +7,26 @@
 //! VS Code only the part typed before it switched to Chinese). Switching the input source is
 //! not an option when no plain keyboard layout is enabled, so the text is pasted instead: the
 //! pasteboard is saved, the text is put there marked transient and concealed (clipboard
-//! managers skip it), Cmd+V is posted, and the old contents come back once the app has read
-//! it. Line breaks are still Return key presses, so a typed "\n" keeps its meaning. Nothing is
-//! pasted while the focused element is known to take no text (Cmd+V is a command there). Text of
+//! managers skip it), Cmd+V is posted, and the old contents come back once the pasted line
+//! stands before the caret. A caret that merely moved is no sign of that: the app may still be
+//! busy with the key before the paste (Cmd+A, Return), and with the old contents back too early
+//! it pastes those instead of the line. A line that is not seen to arrive ends the batch as
+//! "not confirmed". Line breaks are still Return key presses, so a typed "\n" keeps its
+//! meaning. Nothing is pasted while the focused element is known to take no text (Cmd+V is a
+//! command there). Text of
 //! digits only is pressed key by key instead, which input methods let through.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardItem, NSPasteboardTypeString,
+};
 use objc2_foundation::{NSArray, NSData, NSString};
 
 use objc2_core_foundation::{CFRetained, CGPoint};
@@ -27,7 +35,7 @@ use objc2_core_graphics::{
     CGPreflightPostEventAccess, CGRequestPostEventAccess, CGScrollEventUnit,
 };
 
-use super::probe::{focus_mark, focus_takes_text};
+use super::probe::{focus_takes_text, focus_text, FocusText};
 use crate::input_guard::{Action, Fuse, Injector, Modifiers, MouseButton, Point, INJECT_MAGIC};
 use crate::{Error, Result};
 
@@ -78,6 +86,8 @@ pub fn request_post_permission() -> bool {
 pub struct MacInjector {
     fuse: Fuse,
     pacing: Pacing,
+    /// The longest a pasted line took to appear so far.
+    slowest_paste: Cell<Duration>,
 }
 
 impl MacInjector {
@@ -88,7 +98,11 @@ impl MacInjector {
 
     /// Creates an injector with custom pacing.
     pub fn with_pacing(fuse: Fuse, pacing: Pacing) -> Self {
-        Self { fuse, pacing }
+        Self {
+            fuse,
+            pacing,
+            slowest_paste: Cell::new(Duration::ZERO),
+        }
     }
 
     fn post(&self, ev: &CFRetained<CGEvent>) {
@@ -235,9 +249,15 @@ impl MacInjector {
 }
 
 impl MacInjector {
-    /// Pastes `text` line by line, pressing Return between lines (see the module doc).
+    /// Pastes `text` line by line, pressing Return between lines (see the module doc). A line
+    /// that a readable field does not show ends it there; where the field cannot tell,
+    /// the rest still goes in, and the action as a whole counts as not confirmed.
     fn paste_text(&self, text: &str) -> Result<()> {
         let text = text.replace("\r\n", "\n");
+        let mut unseen = false;
+        // One loan for the whole text: a line pasted late then finds a line of ours, not what
+        // the person had copied.
+        let mut board = BorrowedPasteboard::new()?;
         for (i, line) in text.split('\n').enumerate() {
             if self.tripped() {
                 return Ok(());
@@ -246,13 +266,27 @@ impl MacInjector {
                 self.key("Enter", Modifiers::default())?;
             }
             if !line.is_empty() {
-                autoreleasepool(|_| self.paste(line))?;
+                match autoreleasepool(|_| self.paste(&mut board, line))? {
+                    Pasted::Seen => {}
+                    Pasted::Missing => return Err(Error::Unconfirmed(MISSING_TEXT)),
+                    Pasted::Unknown => unseen = true,
+                }
             }
+        }
+        if unseen {
+            // The field cannot say when it is done with the last line.
+            let last = Instant::now();
+            while last.elapsed() < PASTE_UNREADABLE && !self.tripped() {
+                thread::sleep(PASTE_POLL);
+            }
+        }
+        if unseen && !self.tripped() {
+            return Err(Error::Unconfirmed(UNREADABLE_TEXT));
         }
         Ok(())
     }
 
-    fn paste(&self, text: &str) -> Result<()> {
+    fn paste(&self, board: &mut BorrowedPasteboard, text: &str) -> Result<Pasted> {
         // Typed characters that miss a text field go nowhere much; a paste that misses one is
         // whatever the app does with Cmd+V (Finder adds the text to the folder as a file).
         if focus_takes_text() == Some(false) {
@@ -260,9 +294,81 @@ impl MacInjector {
                 "the focused element takes no text: nothing pasted".into(),
             ));
         }
+        board.put(text)?;
+        let before = focus_text(text);
+        self.key(
+            "v",
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+        )?;
+        let posted = Instant::now();
+        // Only a field that can show the line is worth more than the fixed time.
+        let limit = match before {
+            Some(field) if field.holds_line.is_some() => {
+                // An app that was slow with one line is slower still with a line that waits
+                // behind other keys.
+                (self.slowest_paste.get() * 4).clamp(PASTE_LIMIT, PASTE_LIMIT_SLOW)
+            }
+            _ => PASTE_SETTLE,
+        };
+        let mut now = before;
+        let mut seen = false;
+        // A person who takes over gets their own clipboard back after the shorter time.
+        while !seen
+            && posted.elapsed() < limit
+            && !(self.tripped() && posted.elapsed() >= PASTE_SETTLE)
+        {
+            thread::sleep(PASTE_POLL);
+            now = focus_text(text);
+            seen = line_arrived(before, now);
+        }
+        if seen {
+            self.slowest_paste
+                .set(self.slowest_paste.get().max(posted.elapsed()));
+            thread::sleep(PASTE_AFTER_CHANGE);
+        }
+        Ok(match now {
+            _ if seen => Pasted::Seen,
+            Some(field) if field.holds_line == Some(false) => Pasted::Missing,
+            _ => Pasted::Unknown,
+        })
+    }
+}
+
+/// The pasteboard while it holds lines of ours. Dropping it brings the old contents back,
+/// whichever way the paste ends.
+struct BorrowedPasteboard {
+    board: Retained<NSPasteboard>,
+    saved: Vec<Vec<(Retained<NSString>, Retained<NSData>)>>,
+    ours: isize,
+}
+
+impl BorrowedPasteboard {
+    /// Saves what the person has there. Refused where reading it could bring up the system's
+    /// permission prompt in the middle of a task: the host has other ways to type.
+    fn new() -> Result<Self> {
         let board = NSPasteboard::generalPasteboard();
+        // Older systems have no such setting and never ask.
+        if board.respondsToSelector(sel!(accessBehavior))
+            && board.accessBehavior() != NSPasteboardAccessBehavior::AlwaysAllow
+        {
+            return Err(Error::InjectionFailed(
+                "the clipboard cannot be read without asking: nothing pasted".into(),
+            ));
+        }
         let saved = save_pasteboard(&board);
-        board.clearContents();
+        let ours = board.changeCount();
+        Ok(Self { board, saved, ours })
+    }
+
+    fn put(&mut self, text: &str) -> Result<()> {
+        // The person copied something between two lines: that is what they get back.
+        if self.board.changeCount() != self.ours {
+            self.saved = save_pasteboard(&self.board);
+        }
+        self.board.clearContents();
         let item = NSPasteboardItem::new();
         // SAFETY: a static NSString provided by AppKit.
         let string_type = unsafe { NSPasteboardTypeString };
@@ -270,56 +376,69 @@ impl MacInjector {
         for marker in PASTEBOARD_MARKERS {
             item.setString_forType(&NSString::new(), &NSString::from_str(marker));
         }
-        let written = board.writeObjects(&NSArray::from_retained_slice(&[
+        let written = self.board.writeObjects(&NSArray::from_retained_slice(&[
             ProtocolObject::from_retained(item),
         ]));
+        self.ours = self.board.changeCount();
         if !written {
-            restore_pasteboard(&board, saved);
             return Err(Error::InjectionFailed(
                 "could not write the pasteboard".into(),
             ));
         }
-        let ours = board.changeCount();
-        let before = focus_mark();
-        let pasted = self.key(
-            "v",
-            Modifiers {
-                meta: true,
-                ..Modifiers::default()
-            },
-        );
-        // The app reads the pasteboard when it handles Cmd+V, some time after the event. Where
-        // the focused field reports its selection, the paste moving it shows the app is done
-        // (typically within tens of ms); otherwise wait the fixed time.
-        let posted = Instant::now();
-        let mut handled = false;
-        if before.is_some() {
-            while posted.elapsed() < PASTE_SETTLE {
-                thread::sleep(PASTE_POLL);
-                if focus_mark().is_some_and(|now| Some(now) != before) {
-                    handled = true;
-                    break;
-                }
-            }
-        }
-        if handled {
-            thread::sleep(PASTE_AFTER_CHANGE);
-        } else if let Some(rest) = PASTE_SETTLE.checked_sub(posted.elapsed()) {
-            thread::sleep(rest);
-        }
-        // Someone else wrote the pasteboard meanwhile (the user copied): theirs wins.
-        if board.changeCount() == ours {
-            restore_pasteboard(&board, saved);
-        }
-        pasted
+        Ok(())
     }
 }
 
-/// How long an app gets to read the pasteboard after Cmd+V before the old contents return,
-/// when its focused field cannot show that the paste has landed.
+impl Drop for BorrowedPasteboard {
+    fn drop(&mut self) {
+        // Someone else wrote the pasteboard meanwhile (the user copied): theirs wins.
+        if self.board.changeCount() == self.ours {
+            restore_pasteboard(&self.board, std::mem::take(&mut self.saved));
+        }
+    }
+}
+
+/// What became of a pasted line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pasted {
+    /// It stands before the caret.
+    Seen,
+    /// The field shows other text there.
+    Missing,
+    /// The field does not say.
+    Unknown,
+}
+
+/// Whether `now` shows that the line has been pasted since `before`. Text that already stood
+/// there (the same line typed again) proves nothing until the caret has moved.
+fn line_arrived(before: Option<FocusText>, now: Option<FocusText>) -> bool {
+    let (Some(before), Some(now)) = (before, now) else {
+        return false;
+    };
+    now.holds_line == Some(true)
+        && match before.holds_line {
+            Some(false) => true,
+            Some(true) => now.mark != before.mark,
+            None => false,
+        }
+}
+
+const MISSING_TEXT: &str = "the field does not show the typed text";
+const UNREADABLE_TEXT: &str = "the field does not say whether the typed text arrived";
+
+/// How long an app gets to read the pasteboard after Cmd+V before the next key, when its
+/// focused field cannot show that the paste has landed.
 const PASTE_SETTLE: Duration = Duration::from_millis(250);
+/// The same when it can, but has not yet: the app is slow, and with the old contents back too
+/// early they would be pasted late in place of the line.
+const PASTE_LIMIT: Duration = Duration::from_millis(2000);
+/// The most it is stretched to in an app that has already shown itself slow.
+const PASTE_LIMIT_SLOW: Duration = Duration::from_millis(8000);
+/// Where the field cannot show it: how much longer the last line stays before the old contents
+/// return. An app that stalled for 300 ms still pasted those instead of the line.
+const PASTE_UNREADABLE: Duration = Duration::from_millis(750);
 const PASTE_POLL: Duration = Duration::from_millis(5);
-/// Margin after the field changed, for apps that update the field before their paste handler
+/// Margin after the line is there, for apps that update the field before their paste handler
 /// has returned.
 const PASTE_AFTER_CHANGE: Duration = Duration::from_millis(15);
 
@@ -651,6 +770,42 @@ fn key_event(code: CGKeyCode, down: bool) -> Result<CFRetained<CGEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field(range: (isize, isize), count: i64, holds_line: Option<bool>) -> Option<FocusText> {
+        Some(FocusText {
+            mark: crate::input_guard::macos::probe::FocusMark {
+                range: Some(range),
+                count: Some(count),
+            },
+            holds_line,
+        })
+    }
+
+    #[test]
+    fn a_caret_moved_by_the_key_before_is_no_paste() {
+        let before = field((5, 0), 5, Some(false));
+        // Cmd+A, then Return, handled late.
+        assert!(!line_arrived(before, field((0, 5), 5, Some(false))));
+        assert!(!line_arrived(before, field((6, 0), 6, Some(false))));
+        assert!(line_arrived(before, field((17, 0), 17, Some(true))));
+    }
+
+    #[test]
+    fn the_same_line_again_counts_once_the_caret_moved() {
+        let before = field((5, 0), 5, Some(true));
+        assert!(!line_arrived(before, before));
+        assert!(line_arrived(before, field((10, 0), 10, Some(true))));
+    }
+
+    #[test]
+    fn a_field_that_cannot_say_never_confirms() {
+        assert!(!line_arrived(None, field((5, 0), 5, Some(true))));
+        assert!(!line_arrived(
+            field((0, 0), 0, None),
+            field((5, 0), 5, Some(true))
+        ));
+        assert!(!line_arrived(field((0, 0), 0, Some(false)), None));
+    }
 
     #[test]
     fn shortcuts_press_and_release_their_modifiers() {

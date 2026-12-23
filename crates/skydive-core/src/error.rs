@@ -16,6 +16,11 @@ pub enum Error {
     #[error("injection failed: {0}")]
     InjectionFailed(String),
 
+    /// Text was sent, but the focused field does not show it (or cannot be read). It may still
+    /// have arrived: the host looks before it goes on and does not send the text again blindly.
+    #[error("not confirmed: {0}")]
+    Unconfirmed(&'static str),
+
     /// The physical-input listener could not be started or crashed.
     #[error("listener failed: {0}")]
     ListenerFailed(String),

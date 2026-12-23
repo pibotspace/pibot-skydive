@@ -199,6 +199,28 @@ fn trip_during_the_last_action_is_not_reported_as_completed() {
 }
 
 #[test]
+fn unconfirmed_text_counts_as_sent_and_ends_the_batch() {
+    struct Unsure(usize);
+    impl Injector for Unsure {
+        fn inject(&mut self, _: &Action) -> skydive_core::Result<()> {
+            self.0 += 1;
+            Err(skydive_core::Error::Unconfirmed("test"))
+        }
+    }
+    let mut injector = Unsure(0);
+    let type_a = Action::TypeText("a".into());
+    let report = run_batch(&Fuse::new(), &mut injector, &[type_a.clone(), type_a]);
+    assert_eq!((injector.0, report.executed), (1, 1));
+    match report.outcome {
+        BatchOutcome::Failed { index, error } => {
+            assert_eq!(index, 0);
+            assert_eq!(error.to_string(), "not confirmed: test");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[test]
 fn injector_failure_stops_batch_with_index() {
     let fuse = Fuse::new();
     let mut injector = Recorder {

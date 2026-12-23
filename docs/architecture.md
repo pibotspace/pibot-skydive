@@ -133,8 +133,12 @@ not using, without changing the front app or moving the pointer.
 - **macOS with an input method active** (Pinyin, Rime, Kotoeri…): an input method takes
   character key events into its composition, so the engine pastes instead. It saves the whole
   clipboard, puts the text on it marked transient (clipboard managers skip it), sends ⌘V, waits
-  for the app to read it, and restores the clipboard unless the person copied something
-  meanwhile. Newlines are still sent as Return.
+  until the line stands before the caret, and restores the clipboard unless the person copied
+  something meanwhile. If the line is not seen to arrive, the batch ends there with
+  `not confirmed: …`: the text may or may not be in the field, so the host looks before it goes
+  on. Editors that draw their text themselves can always answer that way. Where macOS would ask
+  the person before the clipboard is read, nothing is pasted and the batch fails before the
+  text. Newlines are still sent as Return.
 - **Windows:** Chinese input methods reorder or swallow injected keys, so the engine turns the
   target window's IME off for the batch and back on afterwards. Characters are sent one
   `SendInput` call each, because modern Notepad drops or reorders faster input.
