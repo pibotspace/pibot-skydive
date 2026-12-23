@@ -27,7 +27,7 @@ use x11rb::protocol::xproto::{
     EventMask, KeyButMask, KeyPressEvent, Keycode, Keysym, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
-use x11rb::protocol::Event;
+use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -423,12 +423,14 @@ struct Keyboard {
 
 /// At most this many characters outside the layout are mapped at once.
 const MAX_SPARES: usize = 32;
-/// Time for clients to refresh their keymap after a mapping change (MappingNotify), both before
-/// the keys that use it and before it changes back.
+/// Time for clients to refresh their keymap after a mapping change (MappingNotify), before the keys
+/// that use it.
 const MAPPING_SETTLE: Duration = Duration::from_millis(20);
-/// How long an app may take to say that it has read the keys sent to it, before the borrowed
-/// keycodes change back all the same.
+/// How long an app may take to say that it has read the keys sent to it. After that nothing more
+/// is typed, and the borrowed keycodes change back.
 const READ_WITHIN: Duration = Duration::from_secs(3);
+/// Time for the app to look up the keys it has read, before their keycodes change back.
+const LOOKUP_SETTLE: Duration = Duration::from_millis(50);
 
 /// Property on the root window that lists the borrowed keycodes as (process, keycode, keysym).
 /// The server keeps a changed mapping after the client is gone, so a process that was killed while
@@ -617,6 +619,13 @@ fn read_so_far(
                 let data = m.data.as_data32();
                 answered = data[0] == ping && data[1] == token;
             }
+            // The window is gone.
+            Ok(Some(Event::Error(e)))
+                if e.error_kind == ErrorKind::Window && e.bad_value == window =>
+            {
+                listen(EventMask::NO_EVENT);
+                return None;
+            }
             Ok(Some(_)) => {}
             Ok(None) if go_on(started.elapsed()) => thread::sleep(Duration::from_millis(1)),
             _ => break,
@@ -639,8 +648,8 @@ pub struct LinuxInjector {
     x: Option<Xconn>,
     /// Keys go straight to this window instead of through XTEST.
     to: Option<Window>,
-    /// A window that did not answer `read_so_far`: not waited for again.
-    silent: Option<Window>,
+    /// Whether a key of the step that runs went out.
+    typed: bool,
 }
 
 impl std::fmt::Debug for LinuxInjector {
@@ -677,7 +686,7 @@ impl LinuxInjector {
             pacing,
             x: None,
             to: None,
-            silent: None,
+            typed: false,
         }
     }
 
@@ -856,6 +865,7 @@ impl LinuxInjector {
                     "shortcuts cannot be sent to a window".to_string(),
                 ));
             }
+            self.typed = true;
             return self.send_key(window, code, shift);
         }
         let mut mods: Vec<Keycode> = Vec::new();
@@ -870,6 +880,7 @@ impl LinuxInjector {
                 mods.push(s);
             }
         }
+        self.typed = true;
         press_with_modifiers(code, &mods, |kind, key| self.fake(kind, key, 0, 0))
     }
 
@@ -877,6 +888,8 @@ impl LinuxInjector {
     /// layout lacks, but for a whole group at once: clients refresh their keymap once per group
     /// instead of twice per character (CJK text went at 19 characters a second).
     fn borrow_spares(&mut self, syms: &[Keysym]) -> Result<Vec<Keycode>> {
+        // Asked before the first key as well: an app that hangs already gets none.
+        self.await_read()?;
         let xc = self.x()?;
         let (conn, root) = (&xc.conn, xc.root);
         let atom = borrowed_atom(conn);
@@ -925,16 +938,14 @@ impl LinuxInjector {
     /// Waits until the app has read the keys sent so far. It looks up a key's character when it
     /// reads the event, on the keyboard as it is then: a busy app that comes to the last keys after
     /// their keycodes were emptied again loses those characters, and with the next group on the
-    /// same keycodes they become others.
-    fn await_read(&mut self) {
-        let (fuse, to, silent) = (self.fuse.clone(), self.to, self.silent);
-        let Ok(xc) = self.x() else { return };
+    /// same keycodes they become others. An error when a window that takes part does not answer:
+    /// its keys may be lost, and more of them would only add to that.
+    fn await_read(&mut self) -> Result<()> {
+        let (fuse, to) = (self.fuse.clone(), self.to);
+        let xc = self.x()?;
         let Some(window) = to.or_else(|| in_front(&xc.conn, xc.root)) else {
-            return;
+            return Ok(());
         };
-        if silent == Some(window) {
-            return;
-        }
         // Once the person took over, the keyboard goes back to them soon.
         let answer = read_so_far(&xc.conn, xc.root, window, |waited| {
             waited
@@ -945,21 +956,24 @@ impl LinuxInjector {
                 }
         });
         if answer == Some(false) && fuse.is_armed() {
-            self.silent = Some(window);
+            return Err(Error::InjectionFailed(
+                "the window is not responding".to_string(),
+            ));
         }
+        Ok(())
     }
 
     /// Empties the borrowed keycodes again, each only while it still holds our character. An error
     /// on one does not keep the others mapped.
     fn return_spares(&mut self, codes: &[Keycode], syms: &[Keysym]) -> Result<()> {
-        self.await_read();
+        let read = self.await_read();
         let xc = self.x()?;
         let (conn, root) = (&xc.conn, xc.root);
         let mut result = conn
             .sync()
             .map_err(|e| Error::InjectionFailed(x_err("sync", e)));
-        // The client must have handled the keys before the mapping changes back.
-        thread::sleep(MAPPING_SETTLE);
+        // Read is not yet looked up.
+        thread::sleep(LOOKUP_SETTLE);
         let atom = borrowed_atom(conn);
         let _grab = Grab::new(conn);
         for (code, sym) in codes.iter().zip(syms) {
@@ -980,13 +994,23 @@ impl LinuxInjector {
                 write_borrowed(conn, root, atom, &list);
             }
         }
-        result
+        result.and(read)
     }
 
     fn key(&mut self, key: &str, modifiers: Modifiers) -> Result<()> {
         let sym =
             key_sym(key).ok_or_else(|| Error::InjectionFailed(format!("unknown key: {key}")))?;
         self.press_sym(sym, &held_syms(modifiers))
+    }
+
+    /// Runs `step`; when it fails after a key went out, that key may have done its work: not a
+    /// step that did nothing.
+    fn keys_out(&mut self, step: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.typed = false;
+        match step(self) {
+            Err(_) if self.typed => Err(Error::Unconfirmed("typing stopped on the way")),
+            done => done,
+        }
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
@@ -1059,8 +1083,8 @@ impl Injector for LinuxInjector {
             Action::Click { at, button, count } => self.click(*at, *button, *count),
             Action::Drag { from, to, button } => self.drag(*from, *to, *button),
             Action::Scroll { at, dx, dy } => self.scroll(*at, *dx, *dy),
-            Action::Key { key, modifiers } => self.key(key, *modifiers),
-            Action::TypeText(text) => self.type_text(text),
+            Action::Key { key, modifiers } => self.keys_out(|x| x.key(key, *modifiers)),
+            Action::TypeText(text) => self.keys_out(|x| x.type_text(text)),
             // run_batch never hands Wait to an injector; nothing to send.
             Action::Wait(_) => Ok(()),
         }

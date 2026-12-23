@@ -1008,7 +1008,8 @@ impl BackgroundInjector {
     }
 
     /// Types `c` at `at` of a field that holds `chars` and looks where it went. One character
-    /// at another place is taken back, so that nothing is left behind.
+    /// at another place is taken back where the field tells its caret (Firefox behind another
+    /// window does not; measured).
     fn send_one(
         &self,
         keys: &mut LinuxInjector,
@@ -1029,14 +1030,22 @@ impl BackgroundInjector {
         let Some(i) = added_at(chars, now.as_deref(), c).filter(|_| !chars.is_empty()) else {
             return Ok((Landed::Unclear, now));
         };
-        // Backspace takes what stands before the caret: only where that is our character.
-        if self.tripped() || !offsets_agree(&chars[..i]) || !self.place_caret(field, i + 1) {
+        // Backspace takes what stands before the caret, so only where the caret is really read
+        // behind our character: one of ours too many is better than one of theirs gone.
+        if self.tripped()
+            || !offsets_agree(&chars[..i])
+            || !self.place_caret(field, i + 1)
+            || self.tree().caret(field) != Some(i + 1)
+        {
             return Ok((Landed::Unclear, now));
         }
-        keys.inject(&Action::Key {
+        let back = keys.inject(&Action::Key {
             key: "Backspace".to_string(),
             modifiers: Modifiers::default(),
-        })?;
+        });
+        if back.is_err() {
+            return Ok((Landed::Unclear, now));
+        }
         let before: String = chars.iter().collect();
         let now = self.await_text(field, &before, VERIFY_WITHIN);
         let landed = if now.as_deref() == Some(before.as_str()) {
