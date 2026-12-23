@@ -237,6 +237,18 @@ struct Counters {
     click_at: AtomicU64,
 }
 
+impl Counters {
+    fn human_idle(&self) -> Option<Duration> {
+        match self.last_human_ms.load(Ordering::Relaxed) {
+            0 => None,
+            stamp => {
+                let at = Duration::from_millis(stamp - 1);
+                Some(self.started.elapsed().saturating_sub(at))
+            }
+        }
+    }
+}
+
 /// Which window the person last pressed a mouse button in, for the background fuse: a press
 /// into the window a background batch works on stops it. The hook only records the point;
 /// the window under it is looked up when asked, outside the hook.
@@ -244,6 +256,11 @@ struct Counters {
 pub struct ClickWatch(Arc<Counters>);
 
 impl ClickWatch {
+    /// Time since the last human input; `None` when there was none.
+    pub fn human_idle(&self) -> Option<Duration> {
+        self.0.human_idle()
+    }
+
     /// The number of human presses so far and the top-level window (as a window id) under the
     /// last one; 0 when none.
     pub fn last(&self) -> (u32, u32) {
@@ -367,13 +384,7 @@ impl InputListener {
 
     /// Time since the last human input past the jitter threshold, if any.
     pub fn human_idle(&self) -> Option<Duration> {
-        match self.counters.last_human_ms.load(Ordering::Relaxed) {
-            0 => None,
-            stamp => {
-                let at = Duration::from_millis(stamp - 1);
-                Some(self.counters.started.elapsed().saturating_sub(at))
-            }
-        }
+        self.counters.human_idle()
     }
 
     /// Times the watchdog found a hook removed by the system and reinstalled the hooks (each

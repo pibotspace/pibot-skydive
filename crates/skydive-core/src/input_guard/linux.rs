@@ -118,7 +118,9 @@ struct Counters {
     self_injected: AtomicU64,
     /// XTEST input from other programs; it still counts as human.
     foreign_injected: AtomicU64,
-    last_human_ms: AtomicU64,
+    /// Milliseconds after `started` of the last human input, plus one; 0 means none yet. Shared
+    /// with [`ClickWatch`].
+    last_human_ms: Arc<AtomicU64>,
     /// Human button presses (not the wheel), for [`ClickWatch`].
     clicks: Arc<AtomicU32>,
 }
@@ -138,7 +140,7 @@ impl InputListener {
             events: AtomicU64::new(0),
             self_injected: AtomicU64::new(0),
             foreign_injected: AtomicU64::new(0),
-            last_human_ms: AtomicU64::new(0),
+            last_human_ms: Arc::new(AtomicU64::new(0)),
             clicks: Arc::new(AtomicU32::new(0)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -177,7 +179,11 @@ impl InputListener {
 
     /// Which window the person last clicked (see [`ClickWatch`]).
     pub fn click_watch(&self) -> ClickWatch {
-        ClickWatch::new(Arc::clone(&self.counters.clicks))
+        ClickWatch::new(
+            Arc::clone(&self.counters.clicks),
+            self.counters.started,
+            Arc::clone(&self.counters.last_human_ms),
+        )
     }
 
     pub fn self_injected_seen(&self) -> u64 {

@@ -60,10 +60,21 @@ mod plat {
         clicks.person_in_front(front_at_start, running)
     }
 }
-/// A press (Windows) or focus (Linux) handing back the foreground it was given is not the person
-/// bringing the app forward; anything else is.
+/// Input this recent means the person is using the app in front (as on macOS).
 #[cfg(any(windows, target_os = "linux"))]
-fn person_in_front(_: &plat::ClickWatch, _: bool, _: std::time::Duration) -> bool {
+const PERSON_ACTIVE: Duration = Duration::from_secs(5);
+
+/// Whether the target app being in front is the person's doing. An app in front since before the
+/// batch counts only while the person is active: with nobody at the machine it stopped every
+/// batch as a takeover. One that came forward during the batch counts, unless a press (Windows)
+/// or focus (Linux) is handing back the foreground it was given.
+#[cfg(any(windows, target_os = "linux"))]
+fn person_in_front(clicks: &plat::ClickWatch, front_at_start: bool, _: Duration) -> bool {
+    if front_at_start {
+        return clicks
+            .human_idle()
+            .is_some_and(|idle| idle <= PERSON_ACTIVE);
+    }
     !plat::returning_foreground()
 }
 #[cfg(target_os = "macos")]

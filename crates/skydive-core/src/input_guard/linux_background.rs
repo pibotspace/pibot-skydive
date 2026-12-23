@@ -1129,6 +1129,9 @@ pub fn borrow_foreground<R>(
 #[derive(Clone)]
 pub struct ClickWatch {
     clicks: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The listener's clock and its stamp of the last human input (milliseconds plus one).
+    started: Instant,
+    last_human_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     seen: std::sync::Arc<std::sync::Mutex<(u32, u32, Option<ProbeConn>)>>,
 }
 
@@ -1139,10 +1142,31 @@ impl std::fmt::Debug for ClickWatch {
 }
 
 impl ClickWatch {
-    pub(crate) fn new(clicks: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+    pub(crate) fn new(
+        clicks: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        started: Instant,
+        last_human_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
             clicks,
+            started,
+            last_human_ms,
             seen: std::sync::Arc::new(std::sync::Mutex::new((0, 0, None))),
+        }
+    }
+
+    /// Time since the last human input; `None` when there was none.
+    pub fn human_idle(&self) -> Option<Duration> {
+        match self
+            .last_human_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => None,
+            stamp => Some(
+                self.started
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(stamp - 1)),
+            ),
         }
     }
 
