@@ -22,6 +22,10 @@
 //! the wait). So the target window is raised again once its app is active, until nothing covers
 //! it. AppKit's activation with all windows was tried instead and was worse: the app in front
 //! often took the front back a moment later, after the wait had seen the target in front.
+//!
+//! A sheet (a save panel, say) is judged by the window it is attached to: that window is brought
+//! forward, and only its own sheets may lie over it. Keys then reach the topmost sheet whichever
+//! of them the step named, so the report says which one that was.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +41,7 @@ use objc2_core_graphics::{
 
 use super::background::{application, on_current_space, perform, resolve_window, set, window_id};
 use super::secure_scan::attribute;
+use super::sheets::{is_sheet, listed_window, sheets_on};
 use super::MacSafetyProbe;
 use crate::input_guard::{Fuse, FuseState, Point, SafetyProbe, TripReason};
 use crate::{Error, Result};
@@ -82,6 +87,8 @@ pub struct BorrowReport {
     pub restore_ms: u64,
     /// False when the person took over and nothing was given back, or giving back failed.
     pub restored: bool,
+    /// The sheet that lay over the named window when the step began: it took the keys.
+    pub sheet: Option<u32>,
 }
 
 fn cursor() -> Point {
@@ -164,19 +171,22 @@ fn small_inside(inner: &CGRect, outer: &CGRect) -> bool {
 }
 
 /// Where window `window` of app `pid` stands in `list` (front to back): `Some(true)` when only
-/// the app's own small windows inside it are in front of it, `Some(false)` when something else
-/// is, `None` when it is not listed.
+/// the app's own small windows inside it and its `sheets` are in front of it, `Some(false)`
+/// when something else is, `None` when it is not listed.
 ///
 /// Finder edits a file name in a small window of its own over the folder window. Raising the
 /// folder window over that editor ended the edit: the rename then took no text, and the text
 /// pasted after it went to the file list (a clipping file in the folder).
-fn front_but_own_children(list: &[ListedWindow], pid: i32, window: u32) -> Option<bool> {
+fn front_but_own_children(
+    list: &[ListedWindow],
+    pid: i32,
+    window: u32,
+    sheets: &[u32],
+) -> Option<bool> {
     let target = list.iter().find(|w| w.id == window)?;
-    Some(
-        list.iter()
-            .take_while(|w| w.id != window)
-            .all(|w| w.pid == pid && small_inside(&w.bounds, &target.bounds)),
-    )
+    Some(list.iter().take_while(|w| w.id != window).all(|w| {
+        w.pid == pid && (sheets.contains(&w.id) || small_inside(&w.bounds, &target.bounds))
+    }))
 }
 
 /// Whether the app's own small windows inside the target sit right above it (an edit in
@@ -208,16 +218,39 @@ fn wait_within(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Why keys sent now would not reach the sheet they are meant for, if so. `window` is the listed
+/// window with the `sheets` on it, `named` what the step asked for.
+///
+/// A sheet that closed while its window came forward would leave the keys to the document. And a
+/// sheet has the front only through its window: with another window of the app in use, the keys
+/// would go there.
+fn sheet_trouble(
+    window: u32,
+    named: u32,
+    sheets: &[u32],
+    focused: impl FnOnce() -> Option<u32>,
+) -> Option<String> {
+    if named != window && !sheets.contains(&named) {
+        return Some(format!("sheet {named} on window {window} has closed"));
+    }
+    if sheets.is_empty() {
+        return None;
+    }
+    focused()
+        .filter(|id| *id != window && !sheets.contains(id))
+        .map(|id| format!("window {id} is in use instead of window {window} and its sheet"))
+}
+
+fn focused_window(pid: i32) -> Option<u32> {
+    window_id(&*attribute(&*application(pid)?, "AXFocusedWindow")?)
+}
+
 /// Waits for the target window to take key status: until the app names it as its focused
-/// window (then a short margin), at most [`SETTLE`]. Stops at once when the person takes over.
-fn settle(pid: i32, window: u32, taken: impl Fn() -> bool) {
+/// window, or one of the `sheets` on it (then a short margin), at most [`SETTLE`]. Stops at once
+/// when the person takes over.
+fn settle(pid: i32, window: u32, sheets: &[u32], taken: impl Fn() -> bool) {
     let started = Instant::now();
-    let keyed = || {
-        application(pid)
-            .and_then(|app| attribute(&app, "AXFocusedWindow"))
-            .and_then(|focused| window_id(&focused))
-            == Some(window)
-    };
+    let keyed = || focused_window(pid).is_some_and(|id| id == window || sheets.contains(&id));
     let mut is_key = false;
     while started.elapsed() < SETTLE && !taken() {
         if keyed() {
@@ -242,7 +275,8 @@ fn ms(d: Duration) -> u64 {
 }
 
 /// Brings window `window` of app `pid` forward, runs `step`, and gives the foreground and the
-/// pointer back unless the person took over (`fuse` tripped on their input).
+/// pointer back unless the person took over (`fuse` tripped on their input). `window` may be a
+/// sheet on one of the app's windows.
 pub fn borrow_foreground<R>(
     pid: i32,
     window: u32,
@@ -253,8 +287,20 @@ pub fn borrow_foreground<R>(
     let started = Instant::now();
     let front = probe.frontmost_pid();
     let home = cursor();
-    let target = resolve_window(pid, window)
-        .ok_or_else(|| Error::InjectionFailed(format!("window {window} of pid {pid} not found")))?;
+    let named = window;
+    let target = match listed_window(pid, named) {
+        Some(w) => w,
+        // Not listed: a window on another Space, or a sheet that no listed window names.
+        None => resolve_window(pid, named)
+            .filter(|w| !is_sheet(w))
+            .ok_or_else(|| {
+                Error::InjectionFailed(format!(
+                    "window {named} of pid {pid} not found: neither a window of the app nor a sheet on one"
+                ))
+            })?,
+    };
+    // From here on `window` is the one the app lists; for a sheet, the one it is attached to.
+    let window = window_id(&target).unwrap_or(named);
     let other_space = !on_current_space(pid, window);
     // Which window comes forward with the app; an app without these still comes forward. Over
     // the app's own small windows (an edit in progress) activation alone brings both forward.
@@ -295,7 +341,12 @@ pub fn borrow_foreground<R>(
     // After a window-targeted background click the window could stay under Finder's for some
     // hundreds of ms with its app already active; asking again brought it up.
     let uncovering = Instant::now();
-    let uncovered = || front_but_own_children(&normal_windows(), pid, window) == Some(true);
+    let uncovered = || {
+        let windows = normal_windows();
+        // The sheets are asked for only when something does lie over the window.
+        front_but_own_children(&windows, pid, window, &[]) == Some(true)
+            || front_but_own_children(&windows, pid, window, &sheets_on(pid, &target)) == Some(true)
+    };
     while !taken() && !uncovered() {
         let _ = set(&target, "AXMain", CFBoolean::new(true));
         let _ = perform(&target, "AXRaise");
@@ -306,7 +357,7 @@ pub fn borrow_foreground<R>(
         }
     }
     if !taken() {
-        settle(pid, window, taken);
+        settle(pid, window, &sheets_on(pid, &target), taken);
     }
     // The app in front could take the front back right after the switch (a keyboard step behind
     // TextEdit or Finder was refused with that app in front 3 of 3 times from the Electron
@@ -317,9 +368,20 @@ pub fn borrow_foreground<R>(
         }
         set_frontmost(pid);
         if wait_within(UNCOVER_WITHIN, || in_front() || taken()) && !taken() {
-            settle(pid, window, taken);
+            settle(pid, window, &sheets_on(pid, &target), taken);
         }
     }
+    let sheets = sheets_on(pid, &target);
+    if !taken() {
+        if let Some(why) = sheet_trouble(window, named, &sheets, || focused_window(pid)) {
+            // Nothing was sent: the person's app goes back in front before this is reported.
+            if let Some(f) = front.filter(|&f| f != pid) {
+                set_frontmost(f);
+            }
+            return Err(Error::InjectionFailed(format!("{why} (pid {pid})")));
+        }
+    }
+    let sheet = sheets.last().copied().filter(|&id| id != named);
     let activate_ms = ms(started.elapsed());
 
     let stepped = Instant::now();
@@ -357,6 +419,70 @@ pub fn borrow_foreground<R>(
             step_ms,
             restore_ms: ms(restoring.elapsed()),
             restored,
+            sheet,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_foundation::CGSize;
+
+    fn listed(pid: i32, id: u32, width: f64) -> ListedWindow {
+        ListedWindow {
+            pid,
+            id,
+            bounds: CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width,
+                    height: 400.0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn only_its_own_sheets_may_lie_over_a_window() {
+        // A save panel (21) with a sheet of its own (22), wider than the document (20).
+        let (go_to, panel, document) = (
+            listed(1, 22, 500.0),
+            listed(1, 21, 880.0),
+            listed(1, 20, 600.0),
+        );
+        let front = |list: &[ListedWindow]| front_but_own_children(list, 1, 20, &[21, 22]);
+        assert_eq!(front(&[go_to, panel, document]), Some(true));
+        // Without knowing the sheets the document counts as covered.
+        assert_eq!(
+            front_but_own_children(&[panel, document], 1, 20, &[]),
+            Some(false)
+        );
+        // Another window of the app, or another app, over the document or between it and a sheet.
+        for other in [listed(1, 30, 600.0), listed(7, 40, 600.0)] {
+            assert_eq!(front(&[other, panel, document]), Some(false));
+            assert_eq!(front(&[panel, other, document]), Some(false));
+        }
+        // A sheet's id used by another process does not count.
+        assert_eq!(front(&[listed(7, 21, 880.0), document]), Some(false));
+        assert_eq!(front(&[panel]), None);
+    }
+
+    #[test]
+    fn keys_for_a_sheet_go_nowhere_else() {
+        let trouble =
+            |named, sheets: &[u32], focused| sheet_trouble(20, named, sheets, || focused).is_some();
+        // The document (20) or its panel (21), with the panel, its own sheet (22) or the document
+        // in use; an app that does not say is not held against the step.
+        for focused in [Some(20), Some(21), Some(22), None] {
+            assert!(!trouble(20, &[21, 22], focused));
+            assert!(!trouble(21, &[21, 22], focused));
+        }
+        // The panel closed meanwhile, or another window of the app is in use.
+        assert!(trouble(21, &[], Some(20)));
+        assert!(trouble(21, &[21], Some(30)));
+        assert!(trouble(20, &[21], Some(30)));
+        // Without a sheet the step is judged as before.
+        assert!(!trouble(20, &[], Some(30)));
+    }
 }

@@ -18,6 +18,8 @@
 //!     window comes forward, the batch runs as `runBatch` does, then the app that was in front
 //!     and the pointer position come back (core `borrow_foreground`; on Windows and Linux the
 //!     report's `borrow` also says `how` the window came forward). Unsupported under Wayland.
+//!     macOS: the id may be a sheet's (a save panel); `borrow.sheet` is there when another sheet
+//!     than the one named lay on top and took the keys.
 //!   - `waitForTrip(timeoutMs)`: Promise<string | null> with the trip reason
 //!   - `trip(reason)`, `reset()`, `state()`, `stats()`
 //! - `backgroundWindows(pid)`: the app's windows (macOS: on any Space), for
@@ -468,7 +470,9 @@ impl Task for RunBatchTask {
             let (report, cost) = borrow_foreground(pid, window, &self.fuse, run).map_err(js_err)?;
             let json = report_json(&report);
             #[cfg(target_os = "macos")]
-            let how = String::new();
+            let how = cost
+                .sheet
+                .map_or(String::new(), |id| format!(r#","sheet":{id}"#));
             #[cfg(not(target_os = "macos"))]
             let how = format!(r#","how":"{}""#, cost.how);
             let borrow = format!(

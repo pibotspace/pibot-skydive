@@ -439,7 +439,7 @@ fn dock_bar_frames(pid: i32) -> Option<Vec<CGRect>> {
     Some(frames)
 }
 
-fn ax_pid(element: &CFType) -> Option<i32> {
+pub(super) fn ax_pid(element: &CFType) -> Option<i32> {
     let mut pid = 0;
     // SAFETY: a live AXUIElement and a valid out pointer.
     let err = unsafe { AXUIElementGetPid(element, &mut pid) };

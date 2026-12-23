@@ -120,6 +120,10 @@ not using, without changing the front app or moving the pointer.
   then gives the front app and the pointer back, unless the person took over during the step.
   If they take over, the engine stops asking for the foreground immediately. Borrowing is not
   supported under Wayland.
+- On macOS a sheet (a save panel, say) has a window id the app does not list. A borrowed step may
+  name it when one of the app's listed windows leads to it; that window comes forward, and only its
+  own sheets may lie over it. Keys always reach the topmost sheet: `borrow.sheet` names it when the
+  step named something else. A sheet no listed window leads to is refused.
 - A background batch has its own fuse: the person's input elsewhere does not stop it. It stops
   when the target window comes to the front or the person clicks into it.
 - Password fields are refused in the background too, and every action rechecks the grant.

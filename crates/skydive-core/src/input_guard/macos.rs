@@ -30,6 +30,7 @@ pub mod borrow;
 mod inject;
 mod probe;
 pub mod secure_scan;
+mod sheets;
 pub use background::{
     background_windows, release_trees, resolve_window, BackgroundInjector, WindowInfo,
 };

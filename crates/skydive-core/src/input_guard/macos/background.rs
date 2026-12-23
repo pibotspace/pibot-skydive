@@ -140,7 +140,7 @@ fn text(element: &CFType, name: &'static str) -> Option<String> {
     attribute(element, name).and_then(|v| string_of(&v))
 }
 
-fn role(element: &CFType) -> String {
+pub(super) fn role(element: &CFType) -> String {
     text(element, "AXRole").unwrap_or_default()
 }
 
@@ -200,7 +200,7 @@ pub fn release_trees() {
     }
 }
 
-fn list(element: &CFType, name: &'static str) -> Vec<Ax> {
+pub(super) fn list(element: &CFType, name: &'static str) -> Vec<Ax> {
     let Some(value) = attribute(element, name) else {
         return Vec::new();
     };
