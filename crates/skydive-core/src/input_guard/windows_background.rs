@@ -995,7 +995,8 @@ fn edit_by_messages(
         if known {
             send(hwnd, EM_SETSEL, end, end as isize)?;
         }
-        if !known || send(hwnd, EM_GETSEL, 0, 0)? != (end | (end << 16)) {
+        // Past 32767 the answer comes with its sign carried into the upper half.
+        if !known || send(hwnd, EM_GETSEL, 0, 0)? & 0xffff_ffff != (end | (end << 16)) {
             return Err(Error::NeedsForeground(
                 "the field keeps a selection that the text would replace".to_string(),
             ));
