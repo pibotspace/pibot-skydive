@@ -27,7 +27,7 @@
 //!
 //! Positions: AT-SPI is asked in coordinates relative to the window (GTK 4 does not know where
 //! its windows are on an X11 screen), and the X client window's place on the root turns them
-//! into root coordinates.
+//! into root coordinates, together with the shadow edge GTK 4 leaves out of its count.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -56,6 +56,7 @@ const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
+const COORD_SCREEN: u32 = 0;
 const COORD_WINDOW: u32 = 1;
 /// `ATSPI_SCROLL_ANYWHERE`: the least scrolling that shows the element.
 const SCROLL_ANYWHERE: u32 = 6;
@@ -129,6 +130,27 @@ fn window_origin(conn: &RustConnection, root: Window, window: Window) -> Option<
         .reply()
         .ok()?;
     Some((f64::from(at.dst_x), f64::from(at.dst_y)))
+}
+
+/// The left and top width of the invisible edge (the shadow) that a window with a title bar of its
+/// own draws around itself; the X window includes it.
+fn shadow_edge(conn: &RustConnection, window: Window) -> Option<(f64, f64)> {
+    let name = intern(conn, "_GTK_FRAME_EXTENTS").ok()?;
+    let reply = conn
+        .get_property(false, window, name, AtomEnum::CARDINAL, 0, 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    let edges: Vec<u32> = reply.value32()?.collect();
+    edge_of(&edges)
+}
+
+/// Left and top of `_GTK_FRAME_EXTENTS`, which lists left, right, top and bottom.
+fn edge_of(edges: &[u32]) -> Option<(f64, f64)> {
+    match edges {
+        [left, _, top, _] => Some((f64::from(*left), f64::from(*top))),
+        _ => None,
+    }
 }
 
 fn window_rect(conn: &RustConnection, root: Window, window: Window) -> Option<Rect> {
@@ -225,6 +247,24 @@ impl Tree {
             y: f64::from(y),
             width: f64::from(w),
             height: f64::from(h),
+        })
+    }
+
+    /// Where on the root window the coordinates begin that `frame`, the accessible of `window`,
+    /// tells relative to its window. GTK 4 counts from inside the shadow edge and then tells no
+    /// place on the screen at all, only (0, 0); older versions and other toolkits count from the
+    /// X window's corner.
+    fn origin(&self, x: &ProbeConn, window: Window, frame: &Element) -> Option<(f64, f64)> {
+        let (left, top) = window_origin(&x.conn, x.root, window)?;
+        let Some(edge) = shadow_edge(&x.conn, window) else {
+            return Some((left, top));
+        };
+        let place: zbus::Result<(i32, i32, i32, i32)> =
+            self.bus
+                .call(frame, COMPONENT, "GetExtents", &(COORD_SCREEN,));
+        Some(match place {
+            Ok((0, 0, _, _)) => (left + edge.0, top + edge.1),
+            _ => (left, top),
         })
     }
 
@@ -641,7 +681,7 @@ pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
             let frame = window_rect(&x.conn, x.root, w);
             let content = tree.as_ref().and_then(|t| {
                 let f = t.frame_of(pid, &title)?;
-                let (ox, oy) = window_origin(&x.conn, x.root, w)?;
+                let (ox, oy) = t.origin(&x, w, &f)?;
                 document_of(t, &f).map(|r| Rect {
                     x: r.x + ox,
                     y: r.y + oy,
@@ -750,9 +790,6 @@ impl BackgroundInjector {
                 self.window, self.pid
             )));
         }
-        let origin = window_origin(&x.conn, x.root, self.window).ok_or_else(|| {
-            Error::InjectionFailed(format!("window {} has no position", self.window))
-        })?;
         let tree = self.tree.as_ref().expect("connected above");
         if self.frame.is_none() {
             let title = window_title(x, self.window);
@@ -763,7 +800,11 @@ impl BackgroundInjector {
                 ))
             })?);
         }
-        Ok((tree, self.frame.clone().expect("found above"), origin))
+        let frame = self.frame.clone().expect("found above");
+        let origin = tree.origin(x, self.window, &frame).ok_or_else(|| {
+            Error::InjectionFailed(format!("window {} has no position", self.window))
+        })?;
+        Ok((tree, frame, origin))
     }
 
     fn hit(&mut self, at: Point) -> Result<(Element, (f64, f64))> {
@@ -1608,7 +1649,7 @@ impl ClickWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{added_at, joins, strayed, units_of, without_fillers, Units};
+    use super::{added_at, edge_of, joins, strayed, units_of, without_fillers, Units};
 
     #[test]
     fn added_at_finds_one_added_character_only() {
@@ -1621,6 +1662,13 @@ mod tests {
         assert_eq!(added_at(&field, Some("abc"), 'c'), None);
         assert_eq!(added_at(&field, Some("xb张c"), 'c'), None);
         assert_eq!(added_at(&field, None, 'c'), None);
+    }
+
+    #[test]
+    fn the_shadow_edge_is_left_and_top_of_four() {
+        assert_eq!(edge_of(&[61, 60, 55, 67]), Some((61.0, 55.0)));
+        assert_eq!(edge_of(&[]), None);
+        assert_eq!(edge_of(&[61, 60]), None);
     }
 
     #[test]
