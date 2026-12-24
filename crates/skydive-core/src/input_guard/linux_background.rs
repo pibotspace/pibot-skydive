@@ -72,6 +72,7 @@ const ROLE_DOCUMENT_WEB: u32 = 95;
 const ROLE_INTERNAL_FRAME: u32 = 28;
 const ROLE_APPLICATION: u32 = 75;
 const STATE_EDITABLE: u32 = 7;
+const STATE_FOCUSED: u32 = 12;
 const STATE_MULTI_LINE: u32 = 17;
 const STATE_SHOWING: u32 = 25;
 
@@ -102,6 +103,8 @@ const KEYS_WITHIN: Duration = Duration::from_secs(5);
 const CARET_SETTLE: Duration = Duration::from_millis(60);
 /// How often in a row the caret has to be read in its place.
 const CARET_READS: usize = 3;
+/// Nothing was written: with a selection nobody knows of, it could replace what is there.
+const SELECTION_UNTOLD: &str = "the field does not tell what is selected in it";
 /// The text went in, but the field holds something else than expected.
 const MISSING_TEXT: &str = "the field does not show the text";
 /// The text went in, but the field cannot be read.
@@ -584,6 +587,13 @@ fn units_of(count: usize, chars: &[char]) -> Option<Units> {
         .find(|u| u.offset(chars) == count)
 }
 
+/// Whether the caret a field tells is worth putting back: it moved since it read `earlier`, and to
+/// another place than `at`. A field whose reading stands still (Firefox after Ctrl+A, behind another
+/// window) says nothing about where the next character goes; the text itself does.
+fn strayed(earlier: Option<usize>, now: Option<usize>, at: usize) -> bool {
+    now.is_some_and(|c| c != at) && now != earlier
+}
+
 /// Whether `c` can become one with the character `before` it. Backspace may take both then.
 fn joins(before: Option<char>, c: char) -> bool {
     before == Some('\u{200D}')
@@ -990,6 +1000,11 @@ impl BackgroundInjector {
             Error::NeedsForeground("the field does not tell how it counts its text".to_string())
         })?;
         let (from, marked) = t.selection(&field, units.offset(&chars));
+        // What is not told may be a selection, and a caret nobody told is a guess: refused before
+        // anything is written, so that a step in front still finds the field as it was.
+        if marked == 0 && !chars.is_empty() && !self.tells_selection(&field) {
+            return Err(Error::NeedsForeground(SELECTION_UNTOLD.to_string()));
+        }
         let first = units.index(&chars, from);
         let selected = (first, units.index(&chars, from + marked) - first);
         let (start, n) = edit_range(selected, length, back, forward);
@@ -1054,8 +1069,11 @@ impl BackgroundInjector {
                     .call(&field, EDITABLE_TEXT, "SetTextContents", &(want.as_str(),));
             now = reads(t);
         }
-        if now.as_deref() == Some(value.as_str()) && n == 0 && !self.tripped() {
-            let (read, out) = self.send_text(&field, insert, &chars, start)?;
+        // Keys replace what is selected, and a page can select its text while its window is behind:
+        // Firefox went on telling the caret and no selection then (measured). So keys go only into
+        // a field that was empty, where all that can be replaced is ours.
+        if now.as_deref() == Some(value.as_str()) && chars.is_empty() && !self.tripped() {
+            let (read, out) = self.send_text(&field, insert)?;
             now = read;
             keys_out = out;
             // The person took over: the batch reports that, whatever is in the field by now.
@@ -1076,6 +1094,13 @@ impl BackgroundInjector {
             Some(_) => Err(Error::Unconfirmed(MISSING_TEXT)),
             None => Err(Error::Unconfirmed(UNREADABLE_TEXT)),
         }
+    }
+
+    /// Whether `field` says that nothing is selected in it and where its caret is.
+    fn tells_selection(&self, field: &Element) -> bool {
+        let t = self.tree();
+        let n: zbus::Result<i32> = t.bus.call(field, TEXT, "GetNSelections", &());
+        matches!(n, Ok(0)) && t.caret(field).is_some()
     }
 
     /// Puts the caret of `field` at offset `at` and waits until it is there. False when it
@@ -1185,19 +1210,14 @@ impl BackgroundInjector {
         Ok((landed, now))
     }
 
-    /// Types `insert` at `start` of a field that holds `chars`, as key events sent to its window
+    /// Types `insert` into a field that is empty, as key events sent to its window
     /// (Firefox takes these in the background, and no accessibility edit at all; measured).
     /// The first two characters go alone: the first has to show up in this field, so that keys that
     /// end up anywhere else stop there, and the second shows that the caret stayed behind the first.
+    /// Where a character went is read from the text; what the field says of its caret stops nothing.
     /// Returns what the field holds afterwards, and whether keys went out that were not seen to be
     /// taken back: then text may be there although the field reads as before.
-    fn send_text(
-        &mut self,
-        field: &Element,
-        insert: &str,
-        chars: &[char],
-        start: usize,
-    ) -> Result<(Option<String>, bool)> {
+    fn send_text(&mut self, field: &Element, insert: &str) -> Result<(Option<String>, bool)> {
         let insert = insert.replace("\r\n", "\n");
         let multi_line = has_state(&self.tree().states(field), STATE_MULTI_LINE);
         // Return in a one-line field may submit its form, and Tab leaves the field.
@@ -1209,26 +1229,27 @@ impl BackgroundInjector {
             return Ok((self.tree().text(field), false));
         }
         self.focusing(field);
-        // Taking the focus puts the caret at the start of the field, whatever it was before.
-        let behind = self.tree().offset(field, chars, &chars[..start]);
-        if !behind.is_some_and(|b| self.place_caret(field, b)) {
-            return if self.tripped() {
-                Ok((self.tree().text(field), false))
-            } else {
-                Err(Error::NeedsForeground(
-                    "the caret of this field does not stay in its place".to_string(),
-                ))
-            };
+        // No caret is set: an empty field has one place only, and a caret set late would come
+        // between two characters.
+        thread::sleep(CARET_SETTLE);
+        // The page may fill the field as it gets the focus.
+        let read = self.tree().text(field);
+        if self.tripped() || read.as_deref() != Some("") {
+            return Ok((read, false));
         }
+        // Not every app says so behind another window; one that did has to go on saying it.
+        let focused = |t: &Tree| has_state(&t.states(field), STATE_FOCUSED);
+        let told_focus = focused(self.tree());
         let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
-        let mut holds = chars.to_vec();
-        let mut at = start;
+        let mut holds = Vec::new();
+        let mut at = 0;
         let mut now = None;
         let mut typed = 0;
         for (n, c) in insert.chars().take(2).enumerate() {
             if self.tripped() {
                 return Ok((now, n > 0));
             }
+            let earlier = self.tree().caret(field);
             let mut again = n > 0;
             loop {
                 let (landed, read) = match self.send_one(&mut keys, field, c, &holds, at) {
@@ -1256,12 +1277,18 @@ impl BackgroundInjector {
             holds.insert(at, c);
             at += 1;
             typed += c.len_utf8();
-            // The next key goes out only once the caret stands behind this one.
             if typed < insert.len() {
-                let behind = self.tree().offset(field, &holds, &holds[..at]);
-                if behind
-                    .is_some_and(|b| !self.caret_stays(field, b) && !self.place_caret(field, b))
-                {
+                // The caret gets time to follow, and is put back where it went elsewhere. A reading
+                // that stands still stops nothing: this character stands in its place, and half a
+                // text helps nobody.
+                if let Some(b) = self.tree().offset(field, &holds, &holds[..at]) {
+                    if !self.caret_stays(field, b) && strayed(earlier, self.tree().caret(field), b)
+                    {
+                        self.place_caret(field, b);
+                    }
+                }
+                // Another field may have the keyboard by now.
+                if told_focus && !focused(self.tree()) {
                     return Ok((now, true));
                 }
             }
@@ -1581,7 +1608,7 @@ impl ClickWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{added_at, joins, units_of, without_fillers, Units};
+    use super::{added_at, joins, strayed, units_of, without_fillers, Units};
 
     #[test]
     fn added_at_finds_one_added_character_only() {
@@ -1594,6 +1621,17 @@ mod tests {
         assert_eq!(added_at(&field, Some("abc"), 'c'), None);
         assert_eq!(added_at(&field, Some("xb张c"), 'c'), None);
         assert_eq!(added_at(&field, None, 'c'), None);
+    }
+
+    #[test]
+    fn a_caret_that_stands_still_or_is_not_told_did_not_stray() {
+        // Behind the character, not told at all, and the same reading as before the key.
+        assert!(!strayed(Some(0), Some(1), 1));
+        assert!(!strayed(None, None, 1));
+        assert!(!strayed(Some(0), Some(0), 1));
+        // It followed, but to somewhere else.
+        assert!(strayed(Some(3), Some(0), 4));
+        assert!(strayed(None, Some(0), 1));
     }
 
     #[test]
