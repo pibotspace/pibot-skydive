@@ -45,7 +45,9 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFNumber, CFRetained, CFString, CFType};
 
 use super::secure_scan::{attribute, ax_value, frame_of, string_of, Frame};
-use crate::input_guard::{Action, Fuse, Injector, Modifiers, MouseButton, Point, PolicyHandle};
+use crate::input_guard::{
+    Action, Fuse, Injector, Meant, Modifiers, MouseButton, Point, PolicyHandle, Rect,
+};
 use crate::{Error, Result};
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -551,6 +553,8 @@ pub struct BackgroundInjector {
     window: Option<Ax>,
     /// The field the last click focused: an app that is not active reports no focused element.
     focus: Option<Ax>,
+    /// Until the first keys went out: a field may grow with its text.
+    meant: Option<Meant>,
 }
 
 impl std::fmt::Debug for BackgroundInjector {
@@ -572,6 +576,33 @@ impl BackgroundInjector {
             policy,
             window: None,
             focus: None,
+            meant: None,
+        }
+    }
+
+    /// Has a click, and the first keys of the batch, refused unless they go to this element.
+    pub fn meaning(mut self, meant: Option<Meant>) -> Self {
+        self.meant = meant;
+        self
+    }
+
+    /// Refuses a field or a control unless it is or lies in the element the host means. One that
+    /// tells no place cannot be compared and passes.
+    fn proven(&self, field: &CFType, secure: bool) -> Result<()> {
+        let rect = |e: &Ax| {
+            frame_of(e).map(|f| Rect {
+                x: f.x,
+                y: f.y,
+                width: f.width,
+                height: f.height,
+            })
+        };
+        match &self.meant {
+            Some(meant) if frame_of(field).is_some() => {
+                let around: Vec<Rect> = lineage(field, ANCESTORS).iter().filter_map(rect).collect();
+                meant.check(&around, secure)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -600,6 +631,8 @@ impl BackgroundInjector {
         let element = element_at(&window, at)
             .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
         if near_secure(&element) {
+            // A password field that only lies where another one was meant says nothing about that.
+            self.proven(&element, true)?;
             return Err(Error::PolicyDenied("password field".to_string()));
         }
         Ok(element)
@@ -609,10 +642,12 @@ impl BackgroundInjector {
         let element = self.hit(at)?;
         let line = lineage(&element, ANCESTORS);
         if let Some(field) = line.iter().find(|e| TEXT_ROLES.contains(&role(e).as_str())) {
+            self.proven(field, false)?;
             set(field, "AXFocused", CFBoolean::new(true))?;
             self.focus = Some(field.clone());
             return Ok(());
         }
+        self.proven(&element, false)?;
         let target = line
             .iter()
             .find(|e| CONTROL_ROLES.contains(&role(e).as_str()) && has_action(e, "AXPress"))
@@ -622,6 +657,7 @@ impl BackgroundInjector {
 
     fn menu(&mut self, at: Point) -> Result<()> {
         let element = self.hit(at)?;
+        self.proven(&element, false)?;
         let target = lineage(&element, ANCESTORS)
             .into_iter()
             .find(|e| has_action(e, "AXShowMenu"))
@@ -763,6 +799,14 @@ impl BackgroundInjector {
         if near_secure(&field) {
             return Err(Error::PolicyDenied("password field".to_string()));
         }
+        // The app names what has its focus, which a click on another field need not have moved.
+        // The clicked one is proven already, and may have moved or grown as it got the focus; so
+        // is one inside it.
+        let clicked = |f: &Ax| lineage(&field, ANCESTORS).contains(f);
+        if !self.focus.as_ref().is_some_and(clicked) {
+            self.proven(&field, false)?;
+        }
+        self.meant = None;
         Ok(field)
     }
 

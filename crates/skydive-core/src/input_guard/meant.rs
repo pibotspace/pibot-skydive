@@ -11,7 +11,7 @@ use crate::{Error, Result};
 pub struct Meant {
     /// Its rectangle on the screen.
     pub frame: Rect,
-    /// The text it held; left out when it is not known.
+    /// The text it held (compared on Linux only); left out when it is not known.
     pub text: Option<String>,
     /// Whether it is a password field; left out when it is not known.
     pub password: Option<bool>,
@@ -77,6 +77,7 @@ pub(crate) const FRAME_SLACK: f64 = 3.0;
 /// Nothing was touched: the element at the point is another one than the host means.
 pub(crate) const NOT_THE_MEANT: &str = "the element at that point is not the one that was meant";
 /// Nothing was touched: the host has to read the field again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const TEXT_CHANGED: &str = "the field holds another text than when it was read";
 
 /// Whether two rectangles are one element's, read twice.
@@ -86,9 +87,19 @@ pub(crate) fn same_place(a: &Rect, b: &Rect) -> bool {
         .all(|d| d.abs() <= FRAME_SLACK)
 }
 
+/// Whether `now` can be the field that was at `was`, with more or fewer lines of text since: it
+/// grows down, or up where it stands at the bottom of its window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn same_or_grown(was: &Rect, now: &Rect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= FRAME_SLACK;
+    near(was.x, now.x)
+        && near(was.width, now.width)
+        && (near(was.y, now.y) || near(was.y + was.height, now.y + now.height))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{same_place, Meant};
+    use super::{same_or_grown, same_place, Meant};
     use crate::input_guard::Rect;
 
     #[test]
@@ -156,5 +167,18 @@ mod tests {
             ..meant
         };
         assert!(open.check(&[at(10.0, 200.0)], true).is_err());
+    }
+
+    #[test]
+    fn a_field_may_have_grown_but_not_moved() {
+        let at = |y, height| Rect {
+            x: 10.0,
+            y,
+            width: 200.0,
+            height,
+        };
+        assert!(same_or_grown(&at(100.0, 30.0), &at(100.0, 90.0)));
+        assert!(same_or_grown(&at(100.0, 30.0), &at(40.0, 90.0)));
+        assert!(!same_or_grown(&at(100.0, 30.0), &at(92.0, 30.0)));
     }
 }

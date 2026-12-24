@@ -66,8 +66,9 @@ use super::{
 use crate::input_guard::background_logic::{
     edit_range, scroll_mark, slider_value, splice, Rect, LINE,
 };
+use crate::input_guard::meant::same_or_grown;
 use crate::input_guard::{
-    Action, Fuse, FuseState, Injector, Modifiers, MouseButton, Point, PolicyHandle,
+    Action, Fuse, FuseState, Injector, Meant, Modifiers, MouseButton, Point, PolicyHandle,
 };
 use crate::{Error, Result};
 
@@ -485,10 +486,12 @@ fn document_of(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement) ->
     None
 }
 
-/// Where the last background click focused a field, per window (pid, window id, point): each
-/// batch has its own injector, and an app that is not in front reports no focus to ask for, so
-/// the field is found again at that point.
-static LAST_FOCUS: std::sync::Mutex<Option<(i32, u32, Point)>> = std::sync::Mutex::new(None);
+/// A window (pid, window id), the point of a click in it, and the bounds of the field there.
+type Focused = (i32, u32, Point, Option<Rect>);
+
+/// Where the last background click focused a field: each batch has its own injector, and an app
+/// that is not in front reports no focus to ask for, so the field is found again at that point.
+static LAST_FOCUS: std::sync::Mutex<Option<Focused>> = std::sync::Mutex::new(None);
 
 /// Set while a background press may have given its window the foreground and it is being
 /// handed back (see [`BackgroundInjector::pressing`]).
@@ -510,6 +513,8 @@ pub struct BackgroundInjector {
     policy: PolicyHandle,
     /// The field the last click focused: an app that is not in front has no focus to ask for.
     focus: Option<IUIAutomationElement>,
+    /// Until the first keys went out: a field may grow with its text.
+    meant: Option<Meant>,
 }
 
 impl std::fmt::Debug for BackgroundInjector {
@@ -530,6 +535,31 @@ impl BackgroundInjector {
             fuse,
             policy,
             focus: None,
+            meant: None,
+        }
+    }
+
+    /// Has a click, and the first keys of the batch, refused unless they go to this element.
+    pub fn meaning(mut self, meant: Option<Meant>) -> Self {
+        self.meant = meant;
+        self
+    }
+
+    /// Refuses a field or a control unless it is or lies in the element the host means. One that
+    /// tells no place cannot be compared and passes.
+    fn proven(
+        &self,
+        walker: &IUIAutomationTreeWalker,
+        field: &IUIAutomationElement,
+        password: bool,
+    ) -> Result<()> {
+        match &self.meant {
+            Some(meant) if bounds(field).is_some() => {
+                let line = lineage(walker, field, ANCESTORS);
+                let around: Vec<Rect> = line.iter().filter_map(bounds).collect();
+                meant.check(&around, password)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -569,6 +599,8 @@ impl BackgroundInjector {
         let e = element_at(&walker, &root, at)
             .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
         if near_password(&walker, &e) {
+            // A password field that only lies where another one was meant says nothing about that.
+            self.proven(&walker, &e, true)?;
             return Err(Error::PolicyDenied("password field".to_string()));
         }
         Ok((walker, e))
@@ -578,6 +610,7 @@ impl BackgroundInjector {
         let (walker, e) = self.hit(at)?;
         let line = lineage(&walker, &e, ANCESTORS);
         if let Some(field) = line.iter().find(|e| is_text_field(e)) {
+            self.proven(&walker, field, false)?;
             // A field with a window of its own (Notepad's RichEdit) takes edit messages without
             // the focus; MSAA's take-focus there goes through the window proxy, which brought
             // Notepad to the front (measured). Elements inside a browser page have no window:
@@ -591,10 +624,11 @@ impl BackgroundInjector {
                 }
             }
             *LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((self.pid, id_of(self.window), at));
+                Some((self.pid, id_of(self.window), at, bounds(field)));
             self.focus = Some(field.clone());
             return Ok(());
         }
+        self.proven(&walker, &e, false)?;
         for c in &line {
             if let Some(p) = pattern::<IUIAutomationInvokePattern>(c, UIA_InvokePatternId) {
                 return self.pressing(|| unsafe { p.Invoke() }.map_err(|e| win_err("Invoke", e)));
@@ -818,10 +852,10 @@ impl BackgroundInjector {
     }
 
     /// The remembered field, which must still be a non-password element of the target window.
-    fn field(&self) -> Result<IUIAutomationElement> {
+    fn field(&mut self) -> Result<IUIAutomationElement> {
         let (walker, root) = self.root()?;
         let remembered = || {
-            let (pid, window, at) = (*LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()))?;
+            let (pid, window, at, was) = (*LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()))?;
             if pid != self.pid || window != id_of(self.window) {
                 return None;
             }
@@ -829,6 +863,11 @@ impl BackgroundInjector {
             lineage(&walker, &hit, ANCESTORS)
                 .into_iter()
                 .find(is_text_field)
+                // After a scroll or a change of the form another field lies there.
+                .filter(|field| match (was, bounds(field)) {
+                    (Some(was), Some(now)) => same_or_grown(&was, &now),
+                    _ => true,
+                })
         };
         let field =
             self.focus.clone().or_else(remembered).ok_or_else(|| {
@@ -846,6 +885,11 @@ impl BackgroundInjector {
         if near_password(&walker, &field) {
             return Err(Error::PolicyDenied("password field".to_string()));
         }
+        // The field clicked in this batch is proven already, and may have moved or grown since.
+        if self.focus.is_none() {
+            self.proven(&walker, &field, false)?;
+        }
+        self.meant = None;
         Ok(field)
     }
 
