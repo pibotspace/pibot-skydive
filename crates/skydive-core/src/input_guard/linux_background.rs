@@ -1287,7 +1287,12 @@ impl BackgroundInjector {
                 if !insert.is_empty() && !keys_out {
                     // A caret at the very place of the text stays in front of it (GTK 4, measured),
                     // and the next text would stand before this one.
-                    let added: Vec<char> = insert.chars().collect();
+                    let shown = if got == want {
+                        insert.to_string()
+                    } else {
+                        insert.replace("\r\n", "\n")
+                    };
+                    let added: Vec<char> = shown.chars().collect();
                     let behind = begin + units.offset(&added);
                     let _: zbus::Result<bool> =
                         self.tree()
