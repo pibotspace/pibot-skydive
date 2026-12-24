@@ -26,7 +26,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, ERROR_INVALID_WINDOW_HANDLE, ERROR_SUCCESS,
+    ERROR_TIMEOUT, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -55,18 +58,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_TRANSPARENT,
+    CallNextHookEx, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WindowFromPoint, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL, WM_NULL,
 };
 
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
@@ -769,6 +773,90 @@ impl Default for Pacing {
     }
 }
 
+/// How long an app may take to answer after a character, before the text goes on without asking.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+/// How long all the answers of a batch may take together, and what every character adds to that.
+/// The host gives a batch 15 s and 8 ms a character, of which the typing itself takes up to 7.
+const ALL_ANSWERS_WITHIN: Duration = Duration::from_secs(8);
+const FOR_A_CHARACTER: Duration = Duration::from_millis(1);
+/// One question; short, so that a stop is seen between two of them.
+const ONE_QUESTION: Duration = Duration::from_millis(50);
+/// An answer that took longer than this came from an app that was at work.
+const AT_ONCE: Duration = Duration::from_millis(2);
+/// Answers wanted after a character. An app takes a question before the keys that wait for it, and
+/// a character is up to three messages (key down, character, key up), so one answer is too few.
+const ANSWERS: u32 = 4;
+
+/// The window that has the keyboard: the one with the focus, else the one in front. In a packaged
+/// app they belong to different programs, and only the first is the one that takes the text.
+fn keyboard_window() -> HWND {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    match unsafe { GetGUIThreadInfo(0, &mut info) } {
+        Ok(()) if !info.hwndFocus.is_invalid() => info.hwndFocus,
+        _ => unsafe { GetForegroundWindow() },
+    }
+}
+
+/// Waits until `window` has dealt with what was sent, by asking it the message that does nothing.
+/// A character that is only sent goes to whatever window has the keyboard by the time the app gets
+/// round to it: a window that the app itself opens for one character would take the next ones.
+/// While it opens that window it does not answer. The person's keys are not touched by this. False
+/// when the window refuses the question or takes longer than `within`; `stopped` ends the wait early.
+fn has_answered(mut window: HWND, within: Duration, stopped: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    let mut wanted = ANSWERS;
+    let mut at_work = false;
+    while wanted > 0 {
+        if stopped() {
+            return true;
+        }
+        if start.elapsed() >= within {
+            return false;
+        }
+        let asked = Instant::now();
+        let answer = unsafe {
+            // A time-out does not always set an error; an older one must not be read for it.
+            SetLastError(ERROR_SUCCESS);
+            SendMessageTimeoutW(
+                window,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                ONE_QUESTION.as_millis() as u32,
+                None,
+            )
+        };
+        if answer.0 != 0 {
+            wanted -= 1;
+        } else {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_INVALID_WINDOW_HANDLE {
+                // It is gone, perhaps because the app is opening another one: ask what is there.
+                window = keyboard_window();
+                if window.is_invalid() {
+                    return true;
+                }
+                wanted = ANSWERS;
+            } else if error != ERROR_TIMEOUT && error != ERROR_SUCCESS {
+                return false;
+            }
+        }
+        if !at_work && (answer.0 == 0 || asked.elapsed() > AT_ONCE) {
+            // It was at work, perhaps on a window that is not in front yet: ask anew, once.
+            at_work = true;
+            wanted = ANSWERS;
+        }
+        if at_work {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    true
+}
+
 /// Injects actions with `SendInput`, every event tagged with [`INJECT_MAGIC`].
 #[derive(Debug)]
 pub struct WinInjector {
@@ -776,6 +864,13 @@ pub struct WinInjector {
     pacing: Pacing,
     /// The target window (as an integer) whose IME is closed for the current batch.
     ime: Option<(isize, ImeClosed)>,
+    /// See [`Self::typing_into`].
+    only: Option<isize>,
+    /// The app was too slow to answer: the rest of the batch goes on without asking.
+    unasked: bool,
+    /// What the answers of the batch have taken so far, and what they may take.
+    waited: Duration,
+    may_wait: Duration,
 }
 
 impl WinInjector {
@@ -788,7 +883,52 @@ impl WinInjector {
             fuse,
             pacing,
             ime: None,
+            only: None,
+            unasked: false,
+            waited: Duration::ZERO,
+            may_wait: ALL_ANSWERS_WITHIN,
         }
+    }
+
+    /// Text goes only into `window`, a top-level window: it, or a window it owns, must be in front
+    /// already and stay there. For a text whose start somebody else has typed: with only the app
+    /// compared, the rest could end up in another window of the app. After every character the app is
+    /// asked for an answer before the next one goes out; one that is too slow is typed into all the
+    /// same, and [`Injector::note`] says so.
+    pub fn typing_into(mut self, window: u32) -> Self {
+        self.only = Some(window as i32 as isize);
+        self
+    }
+
+    /// Whether the window of [`Self::typing_into`] is still in front; asked before every character.
+    fn window_in_front(&self) -> bool {
+        let Some(window) = self.only else {
+            return true;
+        };
+        let mut front = unsafe { GetForegroundWindow() };
+        // An owner chain is short; the limit is for one that changes under the walk.
+        for _ in 0..16 {
+            if front.is_invalid() {
+                return false;
+            }
+            if front.0 as isize == window {
+                return true;
+            }
+            front = unsafe { GetWindow(front, GW_OWNER) }.unwrap_or_default();
+        }
+        false
+    }
+
+    /// An error when it is not; `sent` says whether a part of the text is out.
+    fn still_in_front(&self, sent: bool) -> Result<()> {
+        if self.window_in_front() {
+            return Ok(());
+        }
+        Err(if sent {
+            Error::Unconfirmed("another window came to the front while typing")
+        } else {
+            Error::PolicyDenied("another window is in front".into())
+        })
     }
 
     fn tripped(&self) -> bool {
@@ -964,13 +1104,16 @@ impl WinInjector {
     fn type_text(&mut self, text: &str) -> Result<()> {
         let target = unsafe { GetForegroundWindow() };
         self.check_target(target)?;
+        self.still_in_front(false)?;
         self.close_ime(target);
+        let mut sent = false;
         // CR LF is one line break, not two Enters.
         let text = text.replace("\r\n", "\n");
         for chunk in utf16_chunks(&text, self.pacing.type_chunk) {
             if self.tripped() {
                 return Ok(());
             }
+            self.still_in_front(sent)?;
             // Enter and Tab are commands to an editor (new paragraph, focus or indent), like a
             // shortcut: keys right after them raced it ("line2" came out as "inle2").
             let command = chunk.iter().any(|u| matches!(u, 0x0A | 0x0D | 0x09));
@@ -992,7 +1135,16 @@ impl WinInjector {
                     }
                 }
             }
+            let asked = (self.only.is_some() && !self.unasked).then(keyboard_window);
             self.send(&inputs)?;
+            sent = true;
+            if let Some(window) = asked {
+                self.may_wait += FOR_A_CHARACTER;
+                let within = ANSWER_WITHIN.min(self.may_wait.saturating_sub(self.waited));
+                let start = Instant::now();
+                self.unasked = !has_answered(window, within, || self.tripped());
+                self.waited += start.elapsed();
+            }
             if command {
                 thread::sleep(self.pacing.after_shortcut);
             }
@@ -1018,6 +1170,12 @@ impl Injector for WinInjector {
 
     fn end_batch(&mut self) {
         self.ime = None;
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        self.unasked.then_some(
+            "the app was too slow to answer after each character; typed on without waiting",
+        )
     }
 }
 
@@ -1433,6 +1591,10 @@ impl WinSafetyProbe {
     }
 }
 
+/// How long an unreadable focus is asked about again.
+const FOCUS_RETRY: Duration = Duration::from_millis(200);
+const FOCUS_RETRY_PAUSE: Duration = Duration::from_millis(20);
+
 thread_local! {
     static AUTOMATION: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
 }
@@ -1477,13 +1639,18 @@ impl SafetyProbe for WinSafetyProbe {
         window_pid(hwnd)
     }
 
-    /// Fails closed: when UI Automation cannot answer, typing is refused.
+    /// Fails closed: when UI Automation cannot answer, typing is refused. It is asked again for a
+    /// moment first: an element that goes just now, a list of suggestions say, gives an error.
     fn secure_input_active(&self) -> bool {
-        match focused_is_password() {
-            Ok(password) => password,
-            // No focused element at all (e.g. the desktop): nothing to type a secret into.
-            Err(e) if e.code() == windows::Win32::Foundation::E_FAIL => false,
-            Err(_) => true,
+        let start = Instant::now();
+        loop {
+            match focused_is_password() {
+                Ok(password) => return password,
+                // No focused element at all (e.g. the desktop): nothing to type a secret into.
+                Err(e) if e.code() == windows::Win32::Foundation::E_FAIL => return false,
+                Err(_) if start.elapsed() < FOCUS_RETRY => thread::sleep(FOCUS_RETRY_PAUSE),
+                Err(_) => return true,
+            }
         }
     }
 }

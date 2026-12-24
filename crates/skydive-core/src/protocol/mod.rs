@@ -94,6 +94,8 @@ struct ReportDto<'a> {
     index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
 }
 
 /// Maps a wire-format mouse button to its core type.
@@ -241,6 +243,7 @@ pub fn report_json(report: &BatchReport) -> String {
             BatchOutcome::Failed { .. } => Some(error_text.as_str()),
             _ => None,
         },
+        note: report.note,
     };
     serde_json::to_string(&dto).unwrap_or_else(|_| {
         String::from("{\"outcome\":\"failed\",\"error\":\"report serialization failed\"}")

@@ -5,7 +5,7 @@
 //! close and read no other app. Only taps of Shift and F24 go to whatever is in front.
 #![cfg(windows)]
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,13 +17,13 @@ use skydive_core::input_guard::{
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VK_SHIFT,
+    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    PostThreadMessageW, TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostThreadMessageW, SetForegroundWindow, TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CHAR, WM_QUIT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 fn per_monitor_dpi() {
@@ -111,7 +111,6 @@ fn tagged_input_is_ours_and_untagged_input_trips_fast() {
 /// foreground lock for `SetForegroundWindow`. (Alt would put a window with a menu into
 /// access-key mode, turning the next Ctrl+C into a typed "c".)
 fn give_focus(window: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     let key = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -220,6 +219,22 @@ fn injected_typing_and_shortcuts_reach_an_editor() {
             "the IME is back in native mode"
         );
     }
+    // Text that goes on in one window: not a character for another one, and ours takes it.
+    let more = [Action::TypeText("!".into())];
+    let other = window.hwnd as u32 ^ 1;
+    let mut elsewhere = WinInjector::new(fuse.clone()).typing_into(other);
+    let report = run_batch(&fuse, &mut elsewhere, &more);
+    assert!(
+        matches!(report.outcome, BatchOutcome::Failed { index: 0, .. }) && report.executed == 0,
+        "{report:?}"
+    );
+    let mut here = WinInjector::new(fuse.clone()).typing_into(window.hwnd as u32);
+    let report = run_batch(&fuse, &mut here, &more);
+    assert!(
+        matches!(report.outcome, BatchOutcome::Completed),
+        "{report:?}"
+    );
+    let text = format!("{text}!");
     listener.stop();
 
     // Read the editor itself, not the clipboard, which belongs to the person. RichEdit gives
@@ -234,56 +249,161 @@ fn injected_typing_and_shortcuts_reach_an_editor() {
     assert_eq!(held, text);
 }
 
+/// A window that the app opens for one of our characters gets none of those after it, however long
+/// the app takes to open it.
+#[test]
+#[ignore = "needs an interactive desktop session"]
+fn text_that_goes_on_stops_before_a_window_the_app_opens() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    per_monitor_dpi();
+    for opening_takes in [0, 30, 200] {
+        let window = TestWindow::opening_another(opening_takes);
+        give_focus(window.hwnd());
+        assert_eq!(unsafe { GetForegroundWindow() }, window.hwnd());
+        let fuse = Fuse::new();
+        let mut keys = WinInjector::new(fuse.clone()).typing_into(window.hwnd as u32);
+        let start = Instant::now();
+        let whole = [Action::TypeText("abcdefghij".repeat(10))];
+        let report = run_batch(&fuse, &mut keys, &whole);
+        println!("100 characters: {:?}", start.elapsed());
+        assert!(
+            matches!(report.outcome, BatchOutcome::Completed),
+            "{report:?}"
+        );
+        let report = run_batch(&fuse, &mut keys, &[Action::TypeText("12#34567".into())]);
+        assert!(
+            matches!(report.outcome, BatchOutcome::Failed { index: 0, .. }),
+            "{report:?}"
+        );
+        thread::sleep(Duration::from_millis(500));
+        let other = window.another.lock().unwrap().expect("it was opened");
+        assert_eq!(
+            window_text(HWND(other as _)),
+            "",
+            "after {opening_takes} ms"
+        );
+        assert!(window_text(window.hwnd()).ends_with("j12#"));
+    }
+    // One that does not answer for longer than we wait: the text goes on, and the report says so.
+    let window = TestWindow::opening_another(3000);
+    give_focus(window.hwnd());
+    let fuse = Fuse::new();
+    let mut keys = WinInjector::new(fuse.clone()).typing_into(window.hwnd as u32);
+    let report = run_batch(&fuse, &mut keys, &[Action::TypeText("12#34".into())]);
+    assert!(report.note.is_some(), "{report:?}");
+    thread::sleep(Duration::from_millis(2000));
+}
+
+/// A slow app gets its text whole and in the time that the host allows for it.
+#[test]
+#[ignore = "needs an interactive desktop session"]
+fn text_that_goes_on_is_whole_in_a_slow_app() {
+    per_monitor_dpi();
+    let window = TestWindow::slow(40);
+    give_focus(window.hwnd());
+    let fuse = Fuse::new();
+    let mut keys = WinInjector::new(fuse.clone()).typing_into(window.hwnd as u32);
+    let text = "abcdefghij".repeat(30);
+    let start = Instant::now();
+    let report = run_batch(&fuse, &mut keys, &[Action::TypeText(text.clone())]);
+    let took = start.elapsed();
+    println!("300 characters: {took:?}");
+    assert!(
+        matches!(report.outcome, BatchOutcome::Completed),
+        "{report:?}"
+    );
+    assert!(report.note.is_some(), "{report:?}");
+    assert!(took < Duration::from_millis(15_000 + 8 * 300), "{took:?}");
+    // What was sent without waiting is still being read.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while window_text(window.hwnd()) != text && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(window_text(window.hwnd()), text);
+}
+
 /// A top-level edit control on its own thread with a message loop; dropping it closes it.
 struct TestWindow {
     hwnd: isize,
     thread_id: u32,
+    /// The window of [`Self::opening_another`], once it is open.
+    another: Arc<Mutex<Option<isize>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl TestWindow {
     /// A one-line password box.
     fn password() -> Self {
-        Self::open("EDIT", 0x0020, 120) // ES_PASSWORD
+        Self::open("EDIT", 0x0020, 120, None, 0) // ES_PASSWORD
     }
 
     /// An empty multi-line RichEdit.
     fn editor() -> Self {
         // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
-        Self::open("RICHEDIT50W", 0x0004 | 0x0040 | 0x1000, 300)
+        Self::open("RICHEDIT50W", 0x0004 | 0x0040 | 0x1000, 300, None, 0)
     }
 
-    fn open(class: &'static str, style: u32, height: i32) -> Self {
+    /// An editor that opens a second one, in front and with the keyboard, when it gets a `#`;
+    /// that takes it so many milliseconds.
+    fn opening_another(takes: u64) -> Self {
+        Self::open("RICHEDIT50W", 0x0004 | 0x0040 | 0x1000, 300, Some(takes), 0)
+    }
+
+    /// An editor that takes so many milliseconds for every character.
+    fn slow(takes: u64) -> Self {
+        Self::open("RICHEDIT50W", 0x0004 | 0x0040 | 0x1000, 300, None, takes)
+    }
+
+    fn open(class: &'static str, style: u32, height: i32, opens: Option<u64>, slow: u64) -> Self {
         use windows::core::HSTRING;
         use windows::Win32::System::LibraryLoader::LoadLibraryW;
         let (tx, rx) = mpsc::channel();
+        let another = Arc::new(Mutex::new(None));
+        let opened = another.clone();
         let handle = thread::spawn(move || unsafe {
             per_monitor_dpi();
             // Registers the RichEdit class.
             LoadLibraryW(w!("Msftedit.dll")).expect("load Msftedit.dll");
             // Topmost: a window created by a background process may open behind the
             // foreground one.
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0x0000_0008), // WS_EX_TOPMOST
-                &HSTRING::from(class),
-                w!(""),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(style),
-                200,
-                200,
-                400,
-                height,
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("create the test window");
+            let create = || {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0x0000_0008), // WS_EX_TOPMOST
+                    &HSTRING::from(class),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(style),
+                    200,
+                    200,
+                    400,
+                    height,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let hwnd = create().expect("create the test window");
             let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             tx.send((tid, hwnd.0 as isize)).unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                if msg.message == WM_CHAR {
+                    thread::sleep(Duration::from_millis(slow));
+                }
+                let hash = msg.message == WM_CHAR && msg.wParam.0 == '#' as usize;
+                let Some(takes) = opens.filter(|_| hash) else {
+                    continue;
+                };
+                thread::sleep(Duration::from_millis(takes));
+                let second = create().expect("create the second window");
+                let _ = SetForegroundWindow(second);
+                let _ = SetFocus(Some(second));
+                *opened.lock().unwrap() = Some(second.0 as isize);
+            }
+            if let Some(second) = *opened.lock().unwrap() {
+                let _ = DestroyWindow(HWND(second as _));
             }
             let _ = DestroyWindow(hwnd);
         });
@@ -292,6 +412,7 @@ impl TestWindow {
         Self {
             hwnd,
             thread_id,
+            another,
             handle: Some(handle),
         }
     }

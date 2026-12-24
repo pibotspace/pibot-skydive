@@ -125,6 +125,11 @@ not using, without changing the front app or moving the pointer.
 
 - A step that can't be done in the background reports `needs foreground` before any input is
   sent. The host can then call `runBorrowedBatch`.
+- `runBatchInWindow` (Windows) types on where another program has begun a text. It never brings the
+  window forward, and stops when another window, not one it owns, comes to the front. After each
+  character the app has to answer a question before the next one goes out; when it takes too
+  long, the rest goes out without asking and the report says so in `note`. The host resets
+  the fuse before the first character, not in between.
 - `runBorrowedBatch` brings the window forward, runs the batch with the normal foreground checks,
   then gives the front app and the pointer back, unless the person took over during the step.
   If they take over, the engine stops asking for the foreground immediately. Borrowing is not

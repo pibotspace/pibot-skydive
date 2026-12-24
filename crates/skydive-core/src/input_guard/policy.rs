@@ -186,4 +186,8 @@ impl<I: Injector, P: SafetyProbe> Injector for GuardedInjector<I, P> {
     fn end_batch(&mut self) {
         self.inner.end_batch();
     }
+
+    fn note(&self) -> Option<&'static str> {
+        self.inner.note()
+    }
 }

@@ -130,6 +130,7 @@ fn report(executed: usize, total: usize, outcome: BatchOutcome) -> Value {
         executed,
         total,
         outcome,
+        note: None,
     });
     serde_json::from_str(&text).expect("report_json must produce valid JSON")
 }

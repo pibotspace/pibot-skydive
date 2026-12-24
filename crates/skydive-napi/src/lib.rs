@@ -22,6 +22,8 @@
 //!     than the one named lay on top and took the keys.
 //!   - `beginOwnInput(limitMs)` / `endOwnInput()`: around input that another program sends for
 //!     the host; it is not taken for the person's
+//!   - `runBatchInWindow(windowId, actionsJson, paceMs?)`: Windows: text that goes on where
+//!     another program has begun it; stops when another window comes to the front
 //!   - `waitForTrip(timeoutMs)`: Promise<string | null> with the trip reason
 //!   - `trip(reason)`, `reset()`, `state()`, `stats()`
 //! - `backgroundWindows(pid)`: the app's windows (macOS: on any Space), for
@@ -278,7 +280,28 @@ impl SkydiveEngine {
     /// JSON is invalid, the listener is not running, or a batch is in flight.
     #[napi]
     pub fn run_batch(&self, actions_json: String) -> napi::Result<AsyncTask<RunBatchTask>> {
-        self.batch(actions_json, None)
+        self.batch(actions_json, None, None)
+    }
+
+    /// Windows: types on in window `windowId`, where the host has let another program begin a
+    /// text. Every action has to be text. The window must be in front and is never brought there;
+    /// typing stops before the next character when another window comes to the front; one that it
+    /// owns is no other. `paceMs` is the pause after each character (at most 50); the usual one
+    /// when absent.
+    #[napi]
+    pub fn run_batch_in_window(
+        &self,
+        window_id: u32,
+        actions_json: String,
+        pace_ms: Option<u32>,
+    ) -> napi::Result<AsyncTask<RunBatchTask>> {
+        if !cfg!(windows) {
+            return Err(js_err(skydive_core::Error::Unsupported(
+                "typing in a window",
+            )));
+        }
+        let pace = pace_ms.map(|ms| Duration::from_millis(u64::from(ms.min(50))));
+        self.batch(actions_json, None, Some((window_id, pace)))
     }
 
     /// Runs a JSON action batch in the foreground on window `windowId` of app `pid`, then gives
@@ -294,15 +317,21 @@ impl SkydiveEngine {
         if !cfg!(skydive_guard) {
             return Err(js_err(skydive_core::Error::Unsupported("borrowed batches")));
         }
-        self.batch(actions_json, Some((pid, window_id)))
+        self.batch(actions_json, Some((pid, window_id)), None)
     }
 
     fn batch(
         &self,
         actions_json: String,
         borrow: Option<(i32, u32)>,
+        only: Option<(u32, Option<Duration>)>,
     ) -> napi::Result<AsyncTask<RunBatchTask>> {
         let actions = parse_actions(&actions_json).map_err(js_err)?;
+        if only.is_some() && !actions.iter().all(|a| matches!(a, Action::TypeText(_))) {
+            return Err(js_err(skydive_core::Error::Protocol(
+                "only text goes on in a window".into(),
+            )));
+        }
         #[cfg(skydive_guard)]
         if self.listener.is_none() {
             return Err(napi::Error::from_reason(
@@ -319,6 +348,7 @@ impl SkydiveEngine {
         Ok(AsyncTask::new(RunBatchTask {
             actions,
             borrow,
+            only,
             fuse: self.fuse.clone(),
             policy: self.policy.clone(),
             overlay_pids: self.overlay_pids.clone(),
@@ -466,6 +496,9 @@ pub struct RunBatchTask {
     /// Pid and window to borrow the foreground for (`runBorrowedBatch`).
     #[cfg_attr(not(skydive_guard), allow(dead_code))]
     borrow: Option<(i32, u32)>,
+    /// Window and pause between characters (`runBatchInWindow`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    only: Option<(u32, Option<Duration>)>,
     fuse: Fuse,
     policy: PolicyHandle,
     overlay_pids: Vec<i32>,
@@ -480,11 +513,20 @@ impl Task for RunBatchTask {
         #[cfg(skydive_guard)]
         let run = || {
             let probe = plat::Probe::new(self.overlay_pids.iter().copied());
-            let mut injector = GuardedInjector::new(
-                plat::Injector::new(self.fuse.clone()),
-                probe,
-                self.policy.clone(),
-            );
+            #[cfg(not(windows))]
+            let keys = plat::Injector::new(self.fuse.clone());
+            #[cfg(windows)]
+            let keys = match self.only {
+                None => plat::Injector::new(self.fuse.clone()),
+                Some((window, pace)) => {
+                    let mut pacing = skydive_core::input_guard::windows::Pacing::default();
+                    if let Some(pace) = pace {
+                        pacing.between_events = pace;
+                    }
+                    plat::Injector::with_pacing(self.fuse.clone(), pacing).typing_into(window)
+                }
+            };
+            let mut injector = GuardedInjector::new(keys, probe, self.policy.clone());
             run_batch(&self.fuse, &mut injector, &self.actions)
         };
         #[cfg(skydive_guard)]

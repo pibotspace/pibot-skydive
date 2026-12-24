@@ -11,6 +11,11 @@ pub trait Injector {
     /// Called once when a batch ends, however it ended, to undo state an injector keeps for
     /// the batch (the Windows injector closes the target's IME for it and opens it here).
     fn end_batch(&mut self) {}
+
+    /// Something about the batch that is no error but worth knowing.
+    fn note(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// How a batch ended.
@@ -33,6 +38,8 @@ pub struct BatchReport {
     /// Number of actions in the batch.
     pub total: usize,
     pub outcome: BatchOutcome,
+    /// See [`Injector::note`].
+    pub note: Option<&'static str>,
 }
 
 /// Runs a batch of actions sequentially, checking the fuse before each one.
@@ -47,8 +54,9 @@ pub fn run_batch<I: Injector + ?Sized>(
     injector: &mut I,
     actions: &[Action],
 ) -> BatchReport {
-    let report = run_actions(fuse, injector, actions);
+    let mut report = run_actions(fuse, injector, actions);
     injector.end_batch();
+    report.note = injector.note();
     report
 }
 
@@ -63,6 +71,7 @@ fn run_actions<I: Injector + ?Sized>(
                 executed: index,
                 total: actions.len(),
                 outcome: BatchOutcome::Tripped(reason),
+                note: None,
             };
         }
         if let Action::Wait(duration) = action {
@@ -71,6 +80,7 @@ fn run_actions<I: Injector + ?Sized>(
                     executed: index,
                     total: actions.len(),
                     outcome: BatchOutcome::Tripped(reason),
+                    note: None,
                 };
             }
         } else if let Err(error) = injector.inject(action) {
@@ -81,6 +91,7 @@ fn run_actions<I: Injector + ?Sized>(
                 executed: index + usize::from(sent),
                 total: actions.len(),
                 outcome: BatchOutcome::Failed { index, error },
+                note: None,
             };
         }
         // An injector stops early on a trip and still returns Ok. Without this check a trip
@@ -90,6 +101,7 @@ fn run_actions<I: Injector + ?Sized>(
                 executed: index + 1,
                 total: actions.len(),
                 outcome: BatchOutcome::Tripped(reason),
+                note: None,
             };
         }
     }
@@ -97,5 +109,6 @@ fn run_actions<I: Injector + ?Sized>(
         executed: actions.len(),
         total: actions.len(),
         outcome: BatchOutcome::Completed,
+        note: None,
     }
 }
