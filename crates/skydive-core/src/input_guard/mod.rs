@@ -10,6 +10,7 @@ mod fuse;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+mod own_input;
 mod policy;
 mod runner;
 #[cfg(windows)]
@@ -22,5 +23,6 @@ pub use arbiter::{
 };
 pub use background_logic::Rect;
 pub use fuse::{Fuse, FuseState, TripReason};
+pub use own_input::{OwnInput, OWN_INPUT_GRACE, OWN_INPUT_LIMIT};
 pub use policy::{check_action, GuardedInjector, KeyboardBlock, Policy, PolicyHandle, SafetyProbe};
 pub use runner::{run_batch, BatchOutcome, BatchReport, Injector};

@@ -106,6 +106,11 @@ await engine.runBackgroundBatch(pid, win.id, actionsJson);
 await engine.runBorrowedBatch(pid, win.id, actionsJson);
 
 await engine.waitForTrip(30000);        // "user_input" | "voice" | "host_stop"；超时返回 null
+// 另一个程序（例如驱动）替你发送输入时，前后各调一次（Windows、Linux）：这些输入不算人在操作，
+// 真实的鼠标和键盘照样算。
+engine.beginOwnInput(5000);             // 没调下一句，5 秒后也会自动结束
+engine.endOwnInput();
+
 engine.trip("voice");                   // 语音打断用同一个熔断
 engine.reset();                         // 停下之后由宿主重新武装
 engine.stop();

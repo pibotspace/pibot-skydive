@@ -34,7 +34,8 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
 use super::fuse::TripReason;
 use super::{
-    Action, Fuse, Injector, KeyboardBlock, Modifiers, MouseButton, Point, SafetyProbe, INJECT_MAGIC,
+    Action, Fuse, Injector, KeyboardBlock, Modifiers, MouseButton, OwnInput, Point, SafetyProbe,
+    INJECT_MAGIC,
 };
 use crate::{Error, Result};
 
@@ -133,6 +134,7 @@ struct Counters {
 pub struct InputListener {
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
+    own_input: OwnInput,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -146,6 +148,7 @@ impl InputListener {
             last_human_ms: Arc::new(AtomicU64::new(0)),
             clicks: Arc::new(AtomicU32::new(0)),
         });
+        let own_input = arbiter.own_input().clone();
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let thread = thread::Builder::new()
@@ -159,6 +162,7 @@ impl InputListener {
         let mut listener = Self {
             stop,
             counters,
+            own_input,
             thread: Some(thread),
         };
         match ready_rx.recv_timeout(START_TIMEOUT) {
@@ -174,6 +178,11 @@ impl InputListener {
                 ))
             }
         }
+    }
+
+    /// The host's steps that another program carries out (see [`OwnInput`]).
+    pub fn own_input(&self) -> OwnInput {
+        self.own_input.clone()
     }
 
     pub fn events_seen(&self) -> u64 {
@@ -354,7 +363,10 @@ fn run_listener(
             };
             counters.events.fetch_add(1, Ordering::Relaxed);
             let from_xtest = xtest.contains(&source);
-            let ours = from_xtest && settle_xtest_event(Instant::now());
+            let now = Instant::now();
+            // Settled first, so that our own entries never stay behind.
+            let ours = (from_xtest && settle_xtest_event(now))
+                || arbiter.tag_of(0, from_xtest, now) == INJECT_MAGIC;
             if from_xtest && !ours {
                 counters.foreign_injected.fetch_add(1, Ordering::Relaxed);
             }

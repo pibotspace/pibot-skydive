@@ -215,6 +215,39 @@ fn our_xtest_input_is_ours_and_foreign_xtest_input_trips_fast() {
 }
 
 #[test]
+#[ignore = "needs an X server"]
+fn xtest_input_sent_for_the_host_is_not_the_persons() {
+    let fuse = Fuse::new();
+    let listener = InputListener::start(Arbiter::new(fuse.clone())).expect("listener");
+    let own = listener.own_input();
+    let mut late = Vec::new();
+    for _ in 0..20 {
+        let seen = listener.events_seen();
+        own.begin(Instant::now(), Duration::from_secs(5));
+        foreign_shift();
+        let sent = Instant::now();
+        own.end(sent);
+        while listener.events_seen() < seen + 2 && sent.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_micros(200));
+        }
+        late.push(sent.elapsed());
+        thread::sleep(Duration::from_millis(20));
+    }
+    late.sort();
+    println!("last event after the end of the step: {late:?}");
+    assert!(fuse.is_armed());
+    assert_eq!(listener.human_idle(), None);
+
+    thread::sleep(Duration::from_millis(200));
+    foreign_shift();
+    assert_eq!(
+        fuse.wait_for_trip(Duration::from_millis(500)),
+        Some(TripReason::UserInput)
+    );
+    listener.stop();
+}
+
+#[test]
 #[ignore = "needs an X server with a window manager"]
 fn typing_and_clicks_reach_the_focused_window() {
     let win = TestWindow::open("skydive-t16");

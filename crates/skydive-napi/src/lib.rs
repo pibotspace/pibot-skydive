@@ -20,6 +20,8 @@
 //!     report's `borrow` also says `how` the window came forward). Unsupported under Wayland.
 //!     macOS: the id may be a sheet's (a save panel); `borrow.sheet` is there when another sheet
 //!     than the one named lay on top and took the keys.
+//!   - `beginOwnInput(limitMs)` / `endOwnInput()`: around input that another program sends for
+//!     the host; it is not taken for the person's
 //!   - `waitForTrip(timeoutMs)`: Promise<string | null> with the trip reason
 //!   - `trip(reason)`, `reset()`, `state()`, `stats()`
 //! - `backgroundWindows(pid)`: the app's windows (macOS: on any Space), for
@@ -322,6 +324,33 @@ impl SkydiveEngine {
             overlay_pids: self.overlay_pids.clone(),
             busy: Arc::clone(&self.busy),
         }))
+    }
+
+    /// Tells the listener that another program, a driver with an input connection of its own, now
+    /// sends input for the host: what programs send is not taken for the person's until
+    /// `endOwnInput`, at the latest after `limitMs` (at most 10 s). A real mouse or keyboard
+    /// always counts; a person's input over a remote desktop does not in that time. Does nothing
+    /// while the listener is not running, and nothing yet on macOS.
+    #[napi]
+    pub fn begin_own_input(&self, limit_ms: u32) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(listener) = &self.listener {
+            listener.own_input().begin(
+                std::time::Instant::now(),
+                Duration::from_millis(u64::from(limit_ms)),
+            );
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = limit_ms;
+    }
+
+    /// Ends the step of `beginOwnInput`; its last events may still arrive for a moment.
+    #[napi]
+    pub fn end_own_input(&self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(listener) = &self.listener {
+            listener.own_input().end(std::time::Instant::now());
+        }
     }
 
     /// Resolves with the trip reason as soon as the fuse trips, or `null`

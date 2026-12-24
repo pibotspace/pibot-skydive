@@ -136,6 +136,11 @@ await engine.runBackgroundBatch(pid, win.id, actionsJson);
 await engine.runBorrowedBatch(pid, win.id, actionsJson);
 
 await engine.waitForTrip(30000);        // "user_input" | "voice" | "host_stop", or null on timeout
+// Around input that another program, such as a driver, sends for you (Windows, Linux): it is not
+// taken for the person's. A real mouse or keyboard still counts.
+engine.beginOwnInput(5000);             // over after 5 s even without the next call
+engine.endOwnInput();
+
 engine.trip("voice");                   // voice barge-in uses the same fuse
 engine.reset();                         // the host re-arms after a stop
 engine.stop();

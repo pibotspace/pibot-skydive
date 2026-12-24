@@ -71,7 +71,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
 use super::fuse::TripReason;
-use super::{Action, Fuse, Injector, Modifiers, MouseButton, Point, SafetyProbe, INJECT_MAGIC};
+use super::{
+    Action, Fuse, Injector, Modifiers, MouseButton, OwnInput, Point, SafetyProbe, INJECT_MAGIC,
+};
 use crate::{Error, Result};
 
 #[path = "windows_background.rs"]
@@ -287,6 +289,7 @@ impl ClickWatch {
 pub struct InputListener {
     thread_id: u32,
     counters: Arc<Counters>,
+    own_input: OwnInput,
     thread: Option<JoinHandle<()>>,
     watchdog_stop: Arc<AtomicBool>,
     watchdog: Option<JoinHandle<()>>,
@@ -318,6 +321,7 @@ impl InputListener {
             click_at: AtomicU64::new(0),
         });
         let fuse = arbiter.fuse().clone();
+        let own_input = arbiter.own_input().clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
         let thread = thread::Builder::new()
             .name("skydive-input-hook".to_string())
@@ -339,6 +343,7 @@ impl InputListener {
                 let mut listener = Self {
                     thread_id,
                     counters,
+                    own_input,
                     thread: Some(thread),
                     watchdog_stop,
                     watchdog: None,
@@ -375,6 +380,11 @@ impl InputListener {
 
     pub fn self_injected_seen(&self) -> u64 {
         self.counters.self_injected.load(Ordering::Relaxed)
+    }
+
+    /// The host's steps that another program carries out (see [`OwnInput`]).
+    pub fn own_input(&self) -> OwnInput {
+        self.own_input.clone()
     }
 
     /// Events injected by other software; they were treated as human input.
@@ -577,6 +587,7 @@ fn observe(kind: RawKind, tag: i64, injected_flag: bool) {
             return;
         };
         let counters = Arc::clone(&state.counters);
+        let tag = state.arbiter.tag_of(tag, injected_flag, Instant::now());
         counters.events.fetch_add(1, Ordering::Relaxed);
         if injected_flag && tag != INJECT_MAGIC {
             counters.foreign_injected.fetch_add(1, Ordering::Relaxed);
@@ -601,6 +612,16 @@ fn observe(kind: RawKind, tag: i64, injected_flag: bool) {
             }
         }
     });
+}
+
+/// Whether the event belongs to a step that another program carries out for the host.
+fn own_step(injected_flag: bool) -> bool {
+    HOOK.with(|cell| {
+        cell.try_borrow().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|s| s.arbiter.own_input().covers(Instant::now(), injected_flag))
+        })
+    })
 }
 
 /// Records a human button press at `pt` for [`ClickWatch`].
@@ -660,6 +681,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             MOUSE_TALLY.note_seen();
         }
         if info.dwExtraInfo as i64 != INJECT_MAGIC
+            && !own_step(info.flags & LLMHF_INJECTED != 0)
             && matches!(
                 msg,
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN

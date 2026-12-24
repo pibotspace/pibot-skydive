@@ -1,6 +1,7 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::fuse::{Fuse, TripReason};
+use super::own_input::OwnInput;
 
 /// Value written into every synthetic event we inject
 /// (`kCGEventSourceUserData` on macOS, `dwExtraInfo` on Windows). ASCII "SKYD".
@@ -60,6 +61,7 @@ pub enum Verdict {
 #[derive(Debug)]
 pub struct Arbiter {
     fuse: Fuse,
+    own_input: OwnInput,
     jitter_pt: f64,
     acc_dx: f64,
     acc_dy: f64,
@@ -76,10 +78,26 @@ impl Arbiter {
     pub fn with_jitter(fuse: Fuse, jitter_pt: f64) -> Self {
         Self {
             fuse,
+            own_input: OwnInput::default(),
             jitter_pt,
             acc_dx: 0.0,
             acc_dy: 0.0,
             window_start: None,
+        }
+    }
+
+    /// The host's steps that another program carries out (see [`OwnInput`]).
+    pub fn own_input(&self) -> &OwnInput {
+        &self.own_input
+    }
+
+    /// The tag an event counts with: ours for an event that a program made during such a step,
+    /// otherwise its own `tag`. `by_program` is what the system says about the event's origin.
+    pub fn tag_of(&self, tag: i64, by_program: bool, now: Instant) -> i64 {
+        if self.own_input.covers(now, by_program) {
+            INJECT_MAGIC
+        } else {
+            tag
         }
     }
 

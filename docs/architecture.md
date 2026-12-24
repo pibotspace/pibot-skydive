@@ -103,6 +103,15 @@ stop the Bot.
 4. **The host's stop wins.** The stop signal and the fuse share one flag.
 5. **Every refusal is reported** with the index and reason, for the host's audit log.
 
+## Input that another program sends for the host
+
+A host may also use a driver with an input connection of its own. Its events carry no tag of ours,
+so they would count as the person's. Between `beginOwnInput(limitMs)` and `endOwnInput()`, and for
+100 ms after it, the listener leaves out events that the system marks as made by a program (Windows:
+the injected flag; Linux: the XTEST devices). Real devices count at every moment. Without the second
+call the step ends after `limitMs`, at most 10 s. Limit: a person working through a remote desktop
+tool is not noticed in that time either. On macOS the two calls do nothing yet.
+
 ## Background operation
 
 `runBackgroundBatch(pid, windowId, actions)` runs a batch on one window of an app the person is

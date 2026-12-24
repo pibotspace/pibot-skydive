@@ -2,9 +2,9 @@
 
 use skydive_core::input_guard::{
     Arbiter, Fuse, FuseState, RawEvent, RawKind, TripReason, Verdict, DEFAULT_JITTER_PT,
-    INJECT_MAGIC, JITTER_WINDOW,
+    INJECT_MAGIC, JITTER_WINDOW, OWN_INPUT_GRACE, OWN_INPUT_LIMIT,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
@@ -230,4 +230,79 @@ fn legacy_pibot_tag_is_treated_as_self_injected() {
     };
     assert_eq!(arbiter.on_event(&ev), Verdict::SelfInjected);
     assert!(fuse.is_armed());
+}
+
+/// A key as the listener hands it on: `by_program` is what the system says about its origin.
+fn key_seen(arb: &mut Arbiter, by_program: bool, now: Instant) -> Verdict {
+    let tag = arb.tag_of(0, by_program, now);
+    arb.on_event(&RawEvent {
+        kind: RawKind::Key,
+        tag,
+        at: ms(0),
+    })
+}
+
+#[test]
+fn keys_another_program_sends_for_the_host_are_not_the_persons() {
+    let fuse = Fuse::new();
+    let mut arb = Arbiter::new(fuse.clone());
+    let own = arb.own_input().clone();
+    let start = Instant::now();
+    assert_eq!(key_seen(&mut arb, true, start), Verdict::Takeover);
+    fuse.reset();
+
+    own.begin(start, ms(5000));
+    assert_eq!(
+        key_seen(&mut arb, true, start + ms(300)),
+        Verdict::SelfInjected
+    );
+    own.end(start + ms(400));
+    // Its last events may still be on their way.
+    let late = start + ms(400) + OWN_INPUT_GRACE - ms(5);
+    assert_eq!(key_seen(&mut arb, true, late), Verdict::SelfInjected);
+    assert!(fuse.is_armed());
+
+    let after = start + ms(400) + OWN_INPUT_GRACE + ms(5);
+    assert_eq!(key_seen(&mut arb, true, after), Verdict::Takeover);
+}
+
+#[test]
+fn a_real_key_stops_during_and_just_after_the_hosts_own_step() {
+    let fuse = Fuse::new();
+    let mut arb = Arbiter::new(fuse.clone());
+    let own = arb.own_input().clone();
+    let start = Instant::now();
+    own.begin(start, ms(5000));
+    assert_eq!(key_seen(&mut arb, true, start), Verdict::SelfInjected);
+    assert_eq!(key_seen(&mut arb, false, start), Verdict::Takeover);
+    assert_eq!(fuse.state(), FuseState::Tripped(TripReason::UserInput));
+
+    fuse.reset();
+    own.end(start + ms(10));
+    assert_eq!(key_seen(&mut arb, false, start + ms(11)), Verdict::Takeover);
+}
+
+#[test]
+fn a_step_whose_end_is_missing_ends_by_itself() {
+    let mut arb = Arbiter::new(Fuse::new());
+    let own = arb.own_input().clone();
+    let start = Instant::now();
+    own.begin(start, ms(200));
+    assert_eq!(
+        key_seen(&mut arb, true, start + ms(195)),
+        Verdict::SelfInjected
+    );
+    assert_eq!(key_seen(&mut arb, true, start + ms(205)), Verdict::Takeover);
+    // Telling the end late does not open it again.
+    own.end(start + ms(1000));
+    assert_eq!(
+        key_seen(&mut arb, true, start + ms(1001)),
+        Verdict::Takeover
+    );
+
+    own.begin(start, OWN_INPUT_LIMIT * 100);
+    assert_eq!(
+        key_seen(&mut arb, true, start + OWN_INPUT_LIMIT + ms(5)),
+        Verdict::Takeover
+    );
 }
