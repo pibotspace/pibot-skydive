@@ -1283,7 +1283,19 @@ impl BackgroundInjector {
             }
         }
         match now {
-            Some(got) if got == want || got == sent => Ok(()),
+            Some(got) if got == want || got == sent => {
+                if !insert.is_empty() && !keys_out {
+                    // A caret at the very place of the text stays in front of it (GTK 4, measured),
+                    // and the next text would stand before this one.
+                    let added: Vec<char> = insert.chars().collect();
+                    let behind = begin + units.offset(&added);
+                    let _: zbus::Result<bool> =
+                        self.tree()
+                            .bus
+                            .call(&field, TEXT, "SetCaretOffset", &(behind as i32,));
+                }
+                Ok(())
+            }
             // Still the text it had: nothing happened, so a borrowed step can do it.
             Some(got) if got == value && !keys_out => Err(Error::NeedsForeground(
                 "the field takes no text while its window is in the background".to_string(),
