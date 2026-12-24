@@ -5,7 +5,9 @@
 //!
 //! - A left click becomes the nearest control's action (press, click, activate, jump, check,
 //!   toggle, select, open); on a text field it grabs the focus inside the window and remembers
-//!   the field for the keys that follow.
+//!   the field for the keys that follow. A selection the host did not make ends there, so that
+//!   text never replaces what the app itself selected; when the host does not say, one in the
+//!   focused field stays, to be typed over.
 //! - A right click becomes a menu action where the element has one (a browser page has none:
 //!   refused, for a borrow).
 //! - A drag on a slider sets its Value to the point.
@@ -109,6 +111,8 @@ const CARET_SETTLE: Duration = Duration::from_millis(60);
 const CARET_READS: usize = 3;
 /// Nothing was written: with a selection nobody knows of, it could replace what is there.
 const SELECTION_UNTOLD: &str = "the field does not tell what is selected in it";
+/// Nothing was written: the app selected something else as the field got the focus.
+const SELECTION_CHANGED: &str = "the app changed what is selected in the field";
 /// The text went in, but the field holds something else than expected.
 const MISSING_TEXT: &str = "the field does not show the text";
 /// The text went in, but the field cannot be read.
@@ -586,6 +590,11 @@ impl Tree {
             .and_then(|c| usize::try_from(c).ok())
     }
 
+    /// What is selected, as [`Tree::selection`] says it.
+    fn marked(&self, e: &Element) -> Option<(usize, usize)> {
+        Some(self.selection(e, 0)).filter(|(_, n)| *n > 0)
+    }
+
     /// The selection, or with none the caret, in the field's own units as (start, length).
     fn selection(&self, e: &Element, length: usize) -> (usize, usize) {
         let n: i32 = self.bus.call(e, TEXT, "GetNSelections", &()).unwrap_or(0);
@@ -602,6 +611,24 @@ impl Tree {
         }
         let caret = self.caret(e).unwrap_or(length);
         (caret.min(length), 0)
+    }
+}
+
+/// What becomes of the selection a field shows after it got the focus.
+#[derive(Debug, PartialEq, Eq)]
+enum Selection {
+    Stays,
+    Ends,
+    Changed,
+}
+
+/// `own` was selected before, while the field had the focus; `now` is.
+fn selection_after(own: Option<(usize, usize)>, now: Option<(usize, usize)>) -> Selection {
+    match (own, now) {
+        (_, None) => Selection::Stays,
+        (None, Some(_)) => Selection::Ends,
+        (Some(own), Some(now)) if own == now => Selection::Stays,
+        (Some(_), Some(_)) => Selection::Changed,
     }
 }
 
@@ -934,6 +961,30 @@ impl BackgroundInjector {
         RETURNING_FOREGROUND.store(false, Ordering::Release);
     }
 
+    /// Leaves the selection `own` in `field`, to be typed over. Any other is nobody's and a real
+    /// click would end it: a field that lost the focus keeps what the app selected as the window
+    /// opened, and text would replace it. The caret goes to the end then.
+    fn end_selection(&self, field: &Element, own: Option<(usize, usize)>) -> Result<()> {
+        let t = self.tree();
+        match selection_after(own, t.marked(field)) {
+            Selection::Stays => return Ok(()),
+            Selection::Ends => {}
+            Selection::Changed => {
+                return Err(Error::NeedsForeground(SELECTION_CHANGED.to_string()));
+            }
+        }
+        let end: i32 = t
+            .get(field, TEXT, "CharacterCount")
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| Error::NeedsForeground(SELECTION_UNTOLD.to_string()))?;
+        let _: zbus::Result<bool> = t.bus.call(field, TEXT, "RemoveSelection", &(0i32,));
+        let _: zbus::Result<bool> = t.bus.call(field, TEXT, "SetCaretOffset", &(end,));
+        if wait_within(VERIFY_WITHIN, || t.marked(field).is_none()) {
+            return Ok(());
+        }
+        Err(Error::NeedsForeground(SELECTION_CHANGED.to_string()))
+    }
+
     fn click(&mut self, at: Point) -> Result<()> {
         let (e, origin) = self.hit(at)?;
         let t = self.tree();
@@ -944,7 +995,16 @@ impl BackgroundInjector {
         if let Some(field) = field {
             // The focus inside the window; whether the toolkit says it took it changes nothing,
             // the keys that follow go to this field either way.
+            let replace = self.meant.as_ref().and_then(|m| m.replace);
+            // In a window behind, no field says that it has the focus: a click ends it there.
+            let stays = replace.unwrap_or_else(|| has_state(&t.states(&field), STATE_FOCUSED));
+            let own = t.marked(&field).filter(|_| stays);
             self.focusing(&field);
+            self.end_selection(&field, own)?;
+            if replace == Some(true) && own.is_some() && self.tree().marked(&field).is_none() {
+                // The text would go beside what it is to replace.
+                return Err(Error::NeedsForeground(SELECTION_CHANGED.to_string()));
+            }
             self.focus = Some(field.clone());
             *LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((self.pid, self.window, field));
@@ -1136,6 +1196,15 @@ impl BackgroundInjector {
         // anything is written, so that a step in front still finds the field as it was.
         if marked == 0 && !chars.is_empty() && !self.tells_selection(&field) {
             return Err(Error::NeedsForeground(SELECTION_UNTOLD.to_string()));
+        }
+        // The app may select only a moment after the field got the focus.
+        if marked > 0
+            && self
+                .meant
+                .as_ref()
+                .is_some_and(|m| m.replace == Some(false))
+        {
+            return Err(Error::NeedsForeground(SELECTION_CHANGED.to_string()));
         }
         let first = units.index(&chars, from);
         let selected = (first, units.index(&chars, from + marked) - first);
@@ -1748,7 +1817,22 @@ impl ClickWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{added_at, edge_of, joins, strayed, units_of, without_fillers, Units};
+    use super::{
+        added_at, edge_of, joins, selection_after, strayed, units_of, without_fillers, Selection,
+        Units,
+    };
+
+    #[test]
+    fn only_a_selection_made_on_purpose_is_typed_over() {
+        let all = Some((0, 8));
+        assert_eq!(selection_after(None, None), Selection::Stays);
+        assert_eq!(selection_after(all, all), Selection::Stays);
+        // Left from when the window opened, or made by the app as the field got the focus.
+        assert_eq!(selection_after(None, all), Selection::Ends);
+        // Another part than the one chosen must not be replaced.
+        assert_eq!(selection_after(Some((2, 3)), all), Selection::Changed);
+        assert_eq!(selection_after(all, None), Selection::Stays);
+    }
 
     #[test]
     fn added_at_finds_one_added_character_only() {

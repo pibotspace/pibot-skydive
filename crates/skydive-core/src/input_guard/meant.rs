@@ -15,10 +15,13 @@ pub struct Meant {
     pub text: Option<String>,
     /// Whether it is a password field; left out when it is not known.
     pub password: Option<bool>,
+    /// Whether text goes over what is selected in it (Linux only): the host selected that itself.
+    /// If not, a selection ends first. Left out, only the one in the focused field is typed over.
+    pub replace: Option<bool>,
 }
 
 impl Meant {
-    /// Reads `{"frame":{"x","y","width","height"},"text"?,"password"?}`.
+    /// Reads `{"frame":{"x","y","width","height"},"text"?,"password"?,"replace"?}`.
     pub fn from_json(json: &str) -> Result<Self> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -34,6 +37,7 @@ impl Meant {
             frame: Frame,
             text: Option<String>,
             password: Option<bool>,
+            replace: Option<bool>,
         }
         // The parser's own message can quote the text.
         let wire: Wire = serde_json::from_str(json)
@@ -47,6 +51,7 @@ impl Meant {
             },
             text: wire.text,
             password: wire.password,
+            replace: wire.replace,
         })
     }
 
@@ -68,6 +73,7 @@ impl std::fmt::Debug for Meant {
         f.debug_struct("Meant")
             .field("frame", &self.frame)
             .field("password", &self.password)
+            .field("replace", &self.replace)
             .finish_non_exhaustive()
     }
 }
@@ -128,6 +134,7 @@ mod tests {
             },
             text: Some("private words".to_string()),
             password: None,
+            replace: None,
         };
         assert!(!format!("{meant:?}").contains("private"));
     }
@@ -137,7 +144,9 @@ mod tests {
         let frame = r#""frame":{"x":1,"y":2,"width":3,"height":4}"#;
         let meant = Meant::from_json(&format!(r#"{{{frame},"text":"a"}}"#)).unwrap();
         assert_eq!((meant.frame.y, meant.text.as_deref()), (2.0, Some("a")));
-        assert_eq!(meant.password, None);
+        assert_eq!((meant.password, meant.replace), (None, None));
+        let over = Meant::from_json(&format!(r#"{{{frame},"replace":false}}"#)).unwrap();
+        assert_eq!(over.replace, Some(false));
         let error = Meant::from_json(&format!(r#"{{{frame},"password":"private words"}}"#));
         assert!(!error.unwrap_err().to_string().contains("private"));
     }
@@ -154,6 +163,7 @@ mod tests {
             frame: at(10.0, 200.0),
             text: None,
             password: None,
+            replace: None,
         };
         // The entry of a combo box, and one that lies in nothing of that place.
         assert!(meant
