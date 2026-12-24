@@ -15,8 +15,8 @@ pub struct Meant {
     pub text: Option<String>,
     /// Whether it is a password field; left out when it is not known.
     pub password: Option<bool>,
-    /// Whether text goes over what is selected in it (Linux only): the host selected that itself.
-    /// If not, a selection ends first. Left out, only the one in the focused field is typed over.
+    /// Whether text goes over what is selected in it: the host selected that itself. If not, the
+    /// text goes behind the selection. Left out, a click that gives the field the focus ends it.
     pub replace: Option<bool>,
 }
 
@@ -86,6 +86,17 @@ pub(crate) const NOT_THE_MEANT: &str = "the element at that point is not the one
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const TEXT_CHANGED: &str = "the field holds another text than when it was read";
 
+/// The selection (start, length) an edit starts from: one the host did not make (`replace` is
+/// false) counts as a caret at its end, so that the text goes behind it and takes nothing away.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn typed_over(selected: (usize, usize), replace: Option<bool>) -> (usize, usize) {
+    if replace == Some(false) {
+        (selected.0.saturating_add(selected.1), 0)
+    } else {
+        selected
+    }
+}
+
 /// Whether two rectangles are one element's, read twice.
 pub(crate) fn same_place(a: &Rect, b: &Rect) -> bool {
     [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
@@ -105,7 +116,7 @@ pub(crate) fn same_or_grown(was: &Rect, now: &Rect) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{same_or_grown, same_place, Meant};
+    use super::{same_or_grown, same_place, typed_over, Meant};
     use crate::input_guard::Rect;
 
     #[test]
@@ -121,6 +132,15 @@ mod tests {
         // The next field below, and the same row one shadow edge away.
         assert!(!same_place(&at(80.0, 120.0), &at(80.0, 162.0)));
         assert!(!same_place(&at(80.0, 120.0), &at(104.0, 120.0)));
+    }
+
+    #[test]
+    fn a_selection_the_host_did_not_make_is_not_typed_over() {
+        let all = (2, 6);
+        assert_eq!(typed_over(all, Some(true)), all);
+        assert_eq!(typed_over(all, None), all);
+        assert_eq!(typed_over(all, Some(false)), (8, 0));
+        assert_eq!(typed_over((5, 0), Some(false)), (5, 0));
     }
 
     #[test]

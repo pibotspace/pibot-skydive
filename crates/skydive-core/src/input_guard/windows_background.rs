@@ -66,7 +66,7 @@ use super::{
 use crate::input_guard::background_logic::{
     edit_range, scroll_mark, slider_value, splice, Rect, LINE,
 };
-use crate::input_guard::meant::same_or_grown;
+use crate::input_guard::meant::{same_or_grown, typed_over};
 use crate::input_guard::{
     Action, Fuse, FuseState, Injector, Meant, Modifiers, MouseButton, Point, PolicyHandle,
 };
@@ -515,6 +515,8 @@ pub struct BackgroundInjector {
     focus: Option<IUIAutomationElement>,
     /// Until the first keys went out: a field may grow with its text.
     meant: Option<Meant>,
+    /// Whether text goes over a selection, by the host's word.
+    replace: Option<bool>,
 }
 
 impl std::fmt::Debug for BackgroundInjector {
@@ -536,11 +538,13 @@ impl BackgroundInjector {
             policy,
             focus: None,
             meant: None,
+            replace: None,
         }
     }
 
     /// Has a click, and the first keys of the batch, refused unless they go to this element.
     pub fn meaning(mut self, meant: Option<Meant>) -> Self {
+        self.replace = meant.as_ref().and_then(|m| m.replace);
         self.meant = meant;
         self
     }
@@ -622,6 +626,10 @@ impl BackgroundInjector {
                 ) {
                     let _ = unsafe { legacy.Select(SELFLAG_TAKEFOCUS) };
                 }
+            }
+            if let Some(hwnd) = edit_window(field).filter(|_| self.replace != Some(true)) {
+                // As a real click ends it. If the field keeps it, the edit minds what the host said.
+                end_selection(hwnd);
             }
             *LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((self.pid, id_of(self.window), at, bounds(field)));
@@ -901,8 +909,8 @@ impl BackgroundInjector {
             return Ok(());
         }
         match edit_window(&field) {
-            Some(hwnd) => edit_by_messages(hwnd, insert, back, forward),
-            None => edit_by_value(&field, insert, back, forward),
+            Some(hwnd) => edit_by_messages(hwnd, insert, back, forward, self.replace),
+            None => edit_by_value(&field, insert, back, forward, self.replace),
         }
     }
 
@@ -920,7 +928,7 @@ impl BackgroundInjector {
                 // command (submit) the patterns cannot give.
                 let field = self.field()?;
                 match edit_window(&field) {
-                    Some(hwnd) => edit_by_messages(hwnd, &newline(hwnd), 0, 0),
+                    Some(hwnd) => edit_by_messages(hwnd, &newline(hwnd), 0, 0, self.replace),
                     None => Err(Error::NeedsForeground(
                         "Return in this field needs the foreground".to_string(),
                     )),
@@ -971,12 +979,31 @@ fn newline(hwnd: HWND) -> String {
 /// Edit and RichEdit windows: EM_REPLACESEL replaces their selection as typing would (the
 /// system carries the string across processes for these messages). The text length must
 /// change by exactly what was replaced and inserted.
-fn edit_by_messages(hwnd: HWND, insert: &str, back: usize, forward: usize) -> Result<()> {
+fn edit_by_messages(
+    hwnd: HWND,
+    insert: &str,
+    back: usize,
+    forward: usize,
+    replace: Option<bool>,
+) -> Result<()> {
     let length = send(hwnd, WM_GETTEXTLENGTH, 0, 0)?;
     let sel = send(hwnd, EM_GETSEL, 0, 0)?;
     let (start, end) = ((sel & 0xffff), ((sel >> 16) & 0xffff));
     // The packed answer holds positions up to 65535 only; past that the selection is unknown.
     let known = length < 0xffff;
+    let (start, end) = if replace == Some(false) && (!known || end > start) {
+        if known {
+            send(hwnd, EM_SETSEL, end, end as isize)?;
+        }
+        if !known || send(hwnd, EM_GETSEL, 0, 0)? != (end | (end << 16)) {
+            return Err(Error::NeedsForeground(
+                "the field keeps a selection that the text would replace".to_string(),
+            ));
+        }
+        (end, end)
+    } else {
+        (start, end)
+    };
     if back > 0 || forward > 0 {
         if !known {
             return Err(Error::NeedsForeground(
@@ -1007,6 +1034,17 @@ fn edit_by_messages(hwnd: HWND, insert: &str, back: usize, forward: usize) -> Re
             )));
         }
         thread::sleep(VERIFY_POLL);
+    }
+}
+
+/// Puts the caret where the selection of an Edit or RichEdit window ends, where there is one.
+fn end_selection(hwnd: HWND) {
+    let Ok(sel) = send(hwnd, EM_GETSEL, 0, 0) else {
+        return;
+    };
+    let (start, end) = (sel & 0xffff, (sel >> 16) & 0xffff);
+    if end > start && send(hwnd, WM_GETTEXTLENGTH, 0, 0).is_ok_and(|n| n < 0xffff) {
+        let _ = send(hwnd, EM_SETSEL, end, end as isize);
     }
 }
 
@@ -1051,6 +1089,7 @@ fn edit_by_value(
     insert: &str,
     back: usize,
     forward: usize,
+    replace: Option<bool>,
 ) -> Result<()> {
     let vp = pattern::<IUIAutomationValuePattern>(field, UIA_ValuePatternId)
         .ok_or_else(|| Error::NeedsForeground("the field takes no text".to_string()))?;
@@ -1061,7 +1100,7 @@ fn edit_by_value(
         .map(|b| b.display().to_string())
         .unwrap_or_default();
     let length = value.encode_utf16().count();
-    let selected = selection(field).unwrap_or((length, 0));
+    let selected = typed_over(selection(field).unwrap_or((length, 0)), replace);
     let (new, _) = splice(&value, edit_range(selected, length, back, forward), insert);
     unsafe { vp.SetValue(&BSTR::from(new.as_str())) }
         .map_err(|e| win_err("setting the value", e))?;

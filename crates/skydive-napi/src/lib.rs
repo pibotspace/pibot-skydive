@@ -417,8 +417,8 @@ impl SkydiveEngine {
     /// `meantJson` names the element the batch is for, as the host read it:
     /// `{"frame":{"x","y","width","height"},"text"?,"password"?,"replace"?}`, the frame as the
     /// actions count their points. A click or context menu and the first keys that would go to another element are
-    /// refused before anything is touched. Linux also compares the text, and types over what is
-    /// selected in the field only with `replace`; otherwise that selection ends first.
+    /// refused before anything is touched. Linux also compares the text. With `replace` false, text
+    /// never goes over what is selected in the field, which the app itself may have done.
     #[napi]
     pub fn run_background_batch(
         &self,

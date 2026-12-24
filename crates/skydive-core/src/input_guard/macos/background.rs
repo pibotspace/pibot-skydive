@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFNumber, CFRetained, CFString, CFType};
 
 use super::secure_scan::{attribute, ax_value, frame_of, string_of, Frame};
+use crate::input_guard::meant::typed_over;
 use crate::input_guard::{
     Action, Fuse, Injector, Meant, Modifiers, MouseButton, Point, PolicyHandle, Rect,
 };
@@ -555,6 +556,8 @@ pub struct BackgroundInjector {
     focus: Option<Ax>,
     /// Until the first keys went out: a field may grow with its text.
     meant: Option<Meant>,
+    /// Whether text goes over a selection, by the host's word.
+    replace: Option<bool>,
 }
 
 impl std::fmt::Debug for BackgroundInjector {
@@ -563,6 +566,27 @@ impl std::fmt::Debug for BackgroundInjector {
             .field("pid", &self.pid)
             .field("window_id", &self.window_id)
             .finish()
+    }
+}
+
+/// The selection of a field, as UTF-16 (start, length).
+fn selected_range(field: &Ax) -> Option<(usize, usize)> {
+    attribute(field, "AXSelectedTextRange")
+        .and_then(|v| ax_value::<CfRange>(&v, AX_VALUE_CF_RANGE))
+        .map(|r| (r.location.max(0) as usize, r.length.max(0) as usize))
+}
+
+/// Puts the caret there. A courtesy: the value of the field is what counts.
+fn place_caret(field: &Ax, at: usize) {
+    let caret = CfRange {
+        location: at as isize,
+        length: 0,
+    };
+    // SAFETY: a CFRange for an AXValue of the CFRange type; the value comes back +1.
+    let range =
+        retained(unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&caret as *const CfRange).cast()) });
+    if let Some(range) = range {
+        let _ = set(field, "AXSelectedTextRange", &range);
     }
 }
 
@@ -577,11 +601,13 @@ impl BackgroundInjector {
             window: None,
             focus: None,
             meant: None,
+            replace: None,
         }
     }
 
     /// Has a click, and the first keys of the batch, refused unless they go to this element.
     pub fn meaning(mut self, meant: Option<Meant>) -> Self {
+        self.replace = meant.as_ref().and_then(|m| m.replace);
         self.meant = meant;
         self
     }
@@ -644,6 +670,12 @@ impl BackgroundInjector {
         if let Some(field) = line.iter().find(|e| TEXT_ROLES.contains(&role(e).as_str())) {
             self.proven(field, false)?;
             set(field, "AXFocused", CFBoolean::new(true))?;
+            if self.replace != Some(true) {
+                // As a real click ends it. If the field keeps it, the edit minds what the host said.
+                if let Some((at, n)) = selected_range(field).filter(|(_, n)| *n > 0) {
+                    place_caret(field, at + n);
+                }
+            }
             self.focus = Some(field.clone());
             return Ok(());
         }
@@ -818,27 +850,13 @@ impl BackgroundInjector {
             Error::NeedsForeground("the focused element takes no text".to_string())
         })?;
         let length = value.encode_utf16().count();
-        let selected = attribute(&field, "AXSelectedTextRange")
-            .and_then(|v| ax_value::<CfRange>(&v, AX_VALUE_CF_RANGE))
-            .map(|r| (r.location.max(0) as usize, r.length.max(0) as usize))
-            .unwrap_or((length, 0));
+        let selected = typed_over(selected_range(&field).unwrap_or((length, 0)), self.replace);
         let (new, caret) = splice(&value, edit_range(selected, length, back, forward), insert);
         if self.tripped() {
             return Ok(());
         }
         set(&field, "AXValue", &CFString::from_str(&new))?;
-        let caret = CfRange {
-            location: caret as isize,
-            length: 0,
-        };
-        // SAFETY: a CFRange for an AXValue of the CFRange type; the value comes back +1.
-        let range = retained(unsafe {
-            AXValueCreate(AX_VALUE_CF_RANGE, (&caret as *const CfRange).cast())
-        });
-        if let Some(range) = range {
-            // Where the caret ends up is a courtesy; the value is what counts.
-            let _ = set(&field, "AXSelectedTextRange", &range);
-        }
+        place_caret(&field, caret);
         let started = Instant::now();
         loop {
             if text(&field, "AXValue").as_deref() == Some(new.as_str()) {
