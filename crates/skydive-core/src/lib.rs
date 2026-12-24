@@ -5,6 +5,7 @@
 
 pub mod capture;
 pub mod input_guard;
+pub mod levels;
 pub mod protocol;
 
 mod error;

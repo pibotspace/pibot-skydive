@@ -38,6 +38,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod capture;
+pub mod levels;
 
 use napi::bindgen_prelude::AsyncTask;
 use napi::{Env, Task};
