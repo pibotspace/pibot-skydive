@@ -43,6 +43,7 @@ use zbus::zvariant::{OwnedValue, Value};
 use super::atspi::{has_state, Atspi, Element, ROLE_PASSWORD_TEXT};
 use super::{intern, LinuxInjector, ProbeConn};
 use crate::input_guard::background_logic::{edit_range, scroll_mark, slider_value, Rect, LINE};
+use crate::input_guard::meant::{Meant, NOT_THE_MEANT, TEXT_CHANGED};
 use crate::input_guard::{
     Action, Fuse, FuseState, Injector, Modifiers, MouseButton, Point, PolicyHandle, TripReason,
 };
@@ -87,6 +88,8 @@ const MENU_ACTIONS: [&str; 3] = ["showmenu", "menu", "popup"];
 /// Bounds of one hit-test or scroll search through a window's tree.
 const WALK_NODES: usize = 4000;
 const WALK_BUDGET: Duration = Duration::from_millis(800);
+/// How long the look for a focus in another field may take before the first key.
+const FOCUS_BUDGET: Duration = Duration::from_millis(300);
 /// How far up from the hit element a control, menu or text field is looked for.
 const ANCESTORS: usize = 6;
 /// How often, and how far apart, a press asks again for actions an element listed none of.
@@ -266,6 +269,57 @@ impl Tree {
             Ok((0, 0, _, _)) => (left + edge.0, top + edge.1),
             _ => (left, top),
         })
+    }
+
+    /// The rectangles `e` tells on the root window: its place on the screen, where the toolkit
+    /// knows one, and its place in the window, which begins at `origin`.
+    fn places(&self, e: &Element, origin: (f64, f64)) -> Vec<Rect> {
+        let screen = self
+            .bus
+            .call::<_, (i32, i32, i32, i32)>(e, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            .ok()
+            .filter(|(x, y, w, h)| (*x, *y) != (0, 0) && *w > 0 && *h > 0)
+            .map(|(x, y, w, h)| Rect {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+            });
+        let inside = self.extents(e).map(|r| Rect {
+            x: r.x + origin.0,
+            y: r.y + origin.1,
+            ..r
+        });
+        screen.into_iter().chain(inside).collect()
+    }
+
+    /// Whether a text field under `frame` says that it has the focus, other than `field`, what is
+    /// around it and what is in it: a combo box and its entry share one keyboard focus. Looks for
+    /// [`FOCUS_BUDGET`] at most, so in a large page it can miss one.
+    fn focus_elsewhere(&self, frame: &Element, field: &Element) -> bool {
+        let started = Instant::now();
+        let around = self.lineage(field, 64);
+        let mut queue = std::collections::VecDeque::from([frame.clone()]);
+        let mut visited = 0;
+        while let Some(e) = queue.pop_front() {
+            visited += 1;
+            if visited > WALK_NODES || started.elapsed() > FOCUS_BUDGET {
+                break;
+            }
+            if e == *field {
+                continue;
+            }
+            if has_state(&self.states(&e), STATE_FOCUSED)
+                && self.is_text_field(&e)
+                && !around.contains(&e)
+            {
+                return true;
+            }
+            if !self.hidden_document(&e) {
+                queue.extend(self.children(&e));
+            }
+        }
+        false
     }
 
     /// The element and up to `depth` of its ancestors, the element first.
@@ -745,6 +799,7 @@ pub struct BackgroundInjector {
     frame: Option<Element>,
     /// The field the last click focused.
     focus: Option<Element>,
+    meant: Option<Meant>,
 }
 
 impl std::fmt::Debug for BackgroundInjector {
@@ -768,7 +823,14 @@ impl BackgroundInjector {
             x: None,
             frame: None,
             focus: None,
+            meant: None,
         }
+    }
+
+    /// Has every click of the batch refused unless it finds this element.
+    pub fn meaning(mut self, meant: Option<Meant>) -> Self {
+        self.meant = meant;
+        self
     }
 
     fn tripped(&self) -> bool {
@@ -814,9 +876,34 @@ impl BackgroundInjector {
             .element_at(&frame, local)
             .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
         if tree.near_password(&e) {
+            // A password field that only lies where another one was meant says nothing about that.
+            self.proven(&e, origin, at, true)?;
             return Err(Error::PolicyDenied("password field".to_string()));
         }
         Ok((e, origin))
+    }
+
+    /// Refuses `e` unless it is or lies in the element the host means, before it is touched.
+    fn proven(&self, e: &Element, origin: (f64, f64), at: Point, password: bool) -> Result<()> {
+        let Some(meant) = &self.meant else {
+            return Ok(());
+        };
+        if !meant.frame.contains(at.x, at.y) {
+            return Err(Error::NeedsForeground(NOT_THE_MEANT.to_string()));
+        }
+        let t = self.tree();
+        let around: Vec<Rect> = t
+            .lineage(e, ANCESTORS)
+            .iter()
+            .flat_map(|x| t.places(x, origin))
+            .collect();
+        meant.check(&around, password)?;
+        match &meant.text {
+            Some(text) if !password && t.text(e).as_ref() != Some(text) => {
+                Err(Error::InjectionFailed(TEXT_CHANGED.to_string()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn tree(&self) -> &Tree {
@@ -848,10 +935,13 @@ impl BackgroundInjector {
     }
 
     fn click(&mut self, at: Point) -> Result<()> {
-        let (e, _) = self.hit(at)?;
+        let (e, origin) = self.hit(at)?;
         let t = self.tree();
         let line = t.lineage(&e, ANCESTORS);
-        if let Some(field) = line.iter().find(|x| t.is_text_field(x)).cloned() {
+        let field = line.iter().find(|x| t.is_text_field(x)).cloned();
+        self.proven(field.as_ref().unwrap_or(&e), origin, at, false)?;
+        let t = self.tree();
+        if let Some(field) = field {
             // The focus inside the window; whether the toolkit says it took it changes nothing,
             // the keys that follow go to this field either way.
             self.focusing(&field);
@@ -880,7 +970,8 @@ impl BackgroundInjector {
     }
 
     fn menu(&mut self, at: Point) -> Result<()> {
-        let (e, _) = self.hit(at)?;
+        let (e, origin) = self.hit(at)?;
+        self.proven(&e, origin, at, false)?;
         let t = self.tree();
         for c in t.controls(&e) {
             if let Some(i) = t.action(&c, &MENU_ACTIONS) {
@@ -1281,6 +1372,14 @@ impl BackgroundInjector {
         // Not every app says so behind another window; one that did has to go on saying it.
         let focused = |t: &Tree| has_state(&t.states(field), STATE_FOCUSED);
         let told_focus = focused(self.tree());
+        // Without its word the first character is the test, but not when another field has the keys.
+        if let Some(frame) = self.frame.as_ref().filter(|_| !told_focus) {
+            if self.tree().focus_elsewhere(frame, field) {
+                return Err(Error::NeedsForeground(
+                    "another field of the window has the keyboard focus".to_string(),
+                ));
+            }
+        }
         let mut keys = LinuxInjector::to_window(self.fuse.clone(), self.window);
         let mut holds = Vec::new();
         let mut at = 0;

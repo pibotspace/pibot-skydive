@@ -10,6 +10,8 @@ mod fuse;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+mod meant;
 mod own_input;
 mod policy;
 mod runner;
@@ -23,6 +25,8 @@ pub use arbiter::{
 };
 pub use background_logic::Rect;
 pub use fuse::{Fuse, FuseState, TripReason};
+#[cfg(target_os = "linux")]
+pub use meant::Meant;
 pub use own_input::{OwnInput, OWN_INPUT_GRACE, OWN_INPUT_LIMIT};
 pub use policy::{check_action, GuardedInjector, KeyboardBlock, Policy, PolicyHandle, SafetyProbe};
 pub use runner::{run_batch, BatchOutcome, BatchReport, Injector};

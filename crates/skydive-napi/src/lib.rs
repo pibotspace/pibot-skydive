@@ -108,6 +108,7 @@ mod plat {
         returning_foreground, BackgroundInjector, ClickWatch, InputListener,
         LinuxInjector as Injector, LinuxSafetyProbe as Probe,
     };
+    pub use skydive_core::input_guard::Meant;
     /// X11 has no prompt for XInput2 or XTEST.
     pub fn request_listen_permission() -> bool {
         listen_permission_granted()
@@ -413,14 +414,27 @@ impl SkydiveEngine {
 
     /// Runs a JSON action batch on window `windowId` of app `pid` without bringing it forward;
     /// resolves with the report JSON. The pid must be granted.
+    ///
+    /// Linux: `meantJson` names the element the clicks and context menus are for, as the host read it:
+    /// `{"frame":{"x","y","width","height"},"text"?,"password"?}`, the frame in screen points. A
+    /// click that finds another element there is refused before anything is touched. The other
+    /// platforms do not look at it.
     #[napi]
     pub fn run_background_batch(
         &self,
         pid: i32,
         window_id: u32,
         actions_json: String,
+        meant_json: Option<String>,
     ) -> napi::Result<AsyncTask<RunBackgroundBatchTask>> {
         let actions = parse_actions(&actions_json).map_err(js_err)?;
+        #[cfg(target_os = "linux")]
+        let meant = meant_json
+            .map(|json| plat::Meant::from_json(&json))
+            .transpose()
+            .map_err(js_err)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = meant_json;
         #[cfg(skydive_guard)]
         let clicks = match &self.listener {
             Some(listener) => listener.click_watch(),
@@ -454,6 +468,8 @@ impl SkydiveEngine {
                 policy: self.policy.clone(),
                 clicks,
                 busy: Arc::clone(&self.busy),
+                #[cfg(target_os = "linux")]
+                meant,
             }))
         }
     }
@@ -599,6 +615,8 @@ pub struct RunBackgroundBatchTask {
     #[cfg(skydive_guard)]
     clicks: plat::ClickWatch,
     busy: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    meant: Option<plat::Meant>,
 }
 
 /// How often the background fuse looks at the front app and the person's last click.
@@ -639,12 +657,15 @@ impl Task for RunBackgroundBatchTask {
                     }
                 })
             };
+            #[cfg_attr(target_os = "linux", allow(unused_mut))]
             let mut injector = BackgroundInjector::new(
                 self.pid,
                 self.window_id,
                 self.fuse.clone(),
                 self.policy.clone(),
             );
+            #[cfg(target_os = "linux")]
+            let mut injector = injector.meaning(self.meant.take());
             let report = run_batch(&self.fuse, &mut injector, &self.actions);
             done.store(true, Ordering::Release);
             let _ = watcher.join();

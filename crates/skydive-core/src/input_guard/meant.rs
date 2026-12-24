@@ -1,0 +1,160 @@
+//! What the host says about the element a background batch is for. The engine finds elements by
+//! a point or by the app's own keyboard focus, and either can be a neighbour: the host and a
+//! toolkit may count positions from different corners, and a click on a field does not always
+//! move the focus there.
+
+use super::Rect;
+use crate::{Error, Result};
+
+/// The element the host means with a background batch, as it read it.
+#[derive(Clone)]
+pub struct Meant {
+    /// Its rectangle on the screen.
+    pub frame: Rect,
+    /// The text it held; left out when it is not known.
+    pub text: Option<String>,
+    /// Whether it is a password field; left out when it is not known.
+    pub password: Option<bool>,
+}
+
+impl Meant {
+    /// Reads `{"frame":{"x","y","width","height"},"text"?,"password"?}`.
+    pub fn from_json(json: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            frame: Frame,
+            text: Option<String>,
+            password: Option<bool>,
+        }
+        // The parser's own message can quote the text.
+        let wire: Wire = serde_json::from_str(json)
+            .map_err(|_| Error::Protocol("the meant element is malformed".to_string()))?;
+        Ok(Self {
+            frame: Rect {
+                x: wire.frame.x,
+                y: wire.frame.y,
+                width: wire.frame.width,
+                height: wire.frame.height,
+            },
+            text: wire.text,
+            password: wire.password,
+        })
+    }
+
+    /// Refuses a field that is not this one, before it is touched. `around` holds its rectangle
+    /// and those of its ancestors: a combo box or a spin button is named for the field inside it.
+    pub(crate) fn check(&self, around: &[Rect], password: bool) -> Result<()> {
+        if self.password.is_some_and(|p| p != password)
+            || !around.iter().any(|r| same_place(r, &self.frame))
+        {
+            return Err(Error::NeedsForeground(NOT_THE_MEANT.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// Without the text, which is the person's.
+impl std::fmt::Debug for Meant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meant")
+            .field("frame", &self.frame)
+            .field("password", &self.password)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How far two readings of one rectangle may lie apart; less than the gap between two fields.
+pub(crate) const FRAME_SLACK: f64 = 3.0;
+/// Nothing was touched: the element at the point is another one than the host means.
+pub(crate) const NOT_THE_MEANT: &str = "the element at that point is not the one that was meant";
+/// Nothing was touched: the host has to read the field again.
+pub(crate) const TEXT_CHANGED: &str = "the field holds another text than when it was read";
+
+/// Whether two rectangles are one element's, read twice.
+pub(crate) fn same_place(a: &Rect, b: &Rect) -> bool {
+    [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+        .iter()
+        .all(|d| d.abs() <= FRAME_SLACK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same_place, Meant};
+    use crate::input_guard::Rect;
+
+    #[test]
+    fn a_neighbour_is_not_the_same_place() {
+        let at = |x, y| Rect {
+            x,
+            y,
+            width: 300.0,
+            height: 34.0,
+        };
+        assert!(same_place(&at(80.0, 120.0), &at(80.0, 120.0)));
+        assert!(same_place(&at(80.0, 120.0), &at(81.0, 118.0)));
+        // The next field below, and the same row one shadow edge away.
+        assert!(!same_place(&at(80.0, 120.0), &at(80.0, 162.0)));
+        assert!(!same_place(&at(80.0, 120.0), &at(104.0, 120.0)));
+    }
+
+    #[test]
+    fn what_is_meant_shows_no_text_in_a_log() {
+        let meant = Meant {
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            text: Some("private words".to_string()),
+            password: None,
+        };
+        assert!(!format!("{meant:?}").contains("private"));
+    }
+
+    #[test]
+    fn a_malformed_element_is_refused_without_its_text() {
+        let frame = r#""frame":{"x":1,"y":2,"width":3,"height":4}"#;
+        let meant = Meant::from_json(&format!(r#"{{{frame},"text":"a"}}"#)).unwrap();
+        assert_eq!((meant.frame.y, meant.text.as_deref()), (2.0, Some("a")));
+        assert_eq!(meant.password, None);
+        let error = Meant::from_json(&format!(r#"{{{frame},"password":"private words"}}"#));
+        assert!(!error.unwrap_err().to_string().contains("private"));
+    }
+
+    #[test]
+    fn a_field_inside_the_meant_element_is_the_meant_one() {
+        let at = |x, width| Rect {
+            x,
+            y: 10.0,
+            width,
+            height: 30.0,
+        };
+        let meant = Meant {
+            frame: at(10.0, 200.0),
+            text: None,
+            password: None,
+        };
+        // The entry of a combo box, and one that lies in nothing of that place.
+        assert!(meant
+            .check(&[at(12.0, 170.0), at(10.0, 200.0)], false)
+            .is_ok());
+        assert!(meant
+            .check(&[at(12.0, 170.0), at(0.0, 900.0)], false)
+            .is_err());
+        let open = Meant {
+            password: Some(false),
+            ..meant
+        };
+        assert!(open.check(&[at(10.0, 200.0)], true).is_err());
+    }
+}
