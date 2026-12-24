@@ -107,6 +107,8 @@ const MISSING_TEXT: &str = "the field does not show the text";
 /// The text went in, but the field cannot be read.
 const UNREADABLE_TEXT: &str = "the field cannot be read";
 const VERIFY_POLL: Duration = Duration::from_millis(15);
+/// How often a field that changes meanwhile is asked how it counts.
+const UNITS_READS: usize = 3;
 
 fn atspi_err(what: &str, e: zbus::Error) -> Error {
     Error::InjectionFailed(format!("{what}: {e}"))
@@ -437,20 +439,38 @@ impl Tree {
     }
 
     fn text(&self, e: &Element) -> Option<String> {
-        let read: Option<String> = self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok();
-        read.map(without_fillers)
+        self.raw_text(e).map(without_fillers)
     }
 
-    /// How `e` counts its offsets while it holds `chars`.
+    fn raw_text(&self, e: &Element) -> Option<String> {
+        self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok()
+    }
+
+    /// How `e` counts its offsets while it holds `chars`. None when it holds something else by
+    /// now: a count of another text could stand for the wrong unit.
     fn units(&self, e: &Element, chars: &[char]) -> Option<Units> {
         if one_unit_each(chars) {
             return Some(Units::Characters);
         }
-        let count = self
-            .get(e, TEXT, "CharacterCount")
-            .and_then(|v| i32::try_from(v).ok())
-            .and_then(|c| usize::try_from(c).ok())?;
-        units_of(count, chars)
+        let held: String = chars.iter().collect();
+        for _ in 0..UNITS_READS {
+            let before = self.raw_text(e)?;
+            let count = self
+                .get(e, TEXT, "CharacterCount")
+                .and_then(|v| i32::try_from(v).ok())
+                .and_then(|c| usize::try_from(c).ok());
+            let after = self.raw_text(e)?;
+            if before == after && without_fillers(after.clone()) == held {
+                // Fillers are there to make the offsets those of UTF-16.
+                return if after != held {
+                    Some(Units::Utf16)
+                } else {
+                    units_of(count?, chars)
+                };
+            }
+            thread::sleep(VERIFY_POLL);
+        }
+        None
     }
 
     /// The offset of `e` that stands behind `before`, the start of the `chars` it holds. None when
@@ -564,9 +584,10 @@ fn units_of(count: usize, chars: &[char]) -> Option<Units> {
         .find(|u| u.offset(chars) == count)
 }
 
-/// Whether `c` can become one with the character before it. Backspace may take both then.
-fn joins(c: char) -> bool {
-    matches!(c,
+/// Whether `c` can become one with the character `before` it. Backspace may take both then.
+fn joins(before: Option<char>, c: char) -> bool {
+    before == Some('\u{200D}')
+        || matches!(c,
         '\u{0300}'..='\u{036F}'
         | '\u{200D}'
         | '\u{20D0}'..='\u{20FF}'
@@ -964,7 +985,10 @@ impl BackgroundInjector {
             .ok_or_else(|| Error::NeedsForeground("the field has no text".to_string()))?;
         let chars: Vec<char> = value.chars().collect();
         let length = chars.len();
-        let units = t.units(&field, &chars).unwrap_or(Units::Characters);
+        // In the wrong unit, text beside the one meant would be deleted.
+        let units = t.units(&field, &chars).ok_or_else(|| {
+            Error::NeedsForeground("the field does not tell how it counts its text".to_string())
+        })?;
         let (from, marked) = t.selection(&field, units.offset(&chars));
         let first = units.index(&chars, from);
         let selected = (first, units.index(&chars, from + marked) - first);
@@ -1135,7 +1159,7 @@ impl BackgroundInjector {
         let mut held = chars.to_vec();
         held.insert(i, c);
         let behind = self.tree().offset(field, &held, &held[..=i]);
-        let Some(behind) = behind.filter(|_| !joins(c)) else {
+        let Some(behind) = behind.filter(|_| !joins(i.checked_sub(1).map(|b| held[b]), c)) else {
             return Ok((Landed::Unclear, now));
         };
         if self.tripped()
@@ -1607,10 +1631,13 @@ mod tests {
     #[test]
     fn joining_characters_are_known() {
         for c in ['\u{200D}', '\u{FE0F}', '\u{1F1E8}', '\u{1F3FD}', '\u{0301}'] {
-            assert!(joins(c));
+            assert!(joins(Some('a'), c));
         }
         for c in ['a', '张', '😀', '𠮷'] {
-            assert!(!joins(c));
+            assert!(!joins(Some('😀'), c));
+            assert!(!joins(None, c));
+            // In the middle of a family.
+            assert!(joins(Some('\u{200D}'), c));
         }
     }
 }
