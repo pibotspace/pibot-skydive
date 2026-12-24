@@ -437,17 +437,39 @@ impl Tree {
     }
 
     fn text(&self, e: &Element) -> Option<String> {
-        self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok()
+        let read: Option<String> = self.bus.call(e, TEXT, "GetText", &(0i32, -1i32)).ok();
+        read.map(without_fillers)
     }
 
-    /// Where the caret is, for a field that says so.
+    /// How `e` counts its offsets while it holds `chars`.
+    fn units(&self, e: &Element, chars: &[char]) -> Option<Units> {
+        if one_unit_each(chars) {
+            return Some(Units::Characters);
+        }
+        let count = self
+            .get(e, TEXT, "CharacterCount")
+            .and_then(|v| i32::try_from(v).ok())
+            .and_then(|c| usize::try_from(c).ok())?;
+        units_of(count, chars)
+    }
+
+    /// The offset of `e` that stands behind `before`, the start of the `chars` it holds. None when
+    /// the field does not tell how it counts what stands there.
+    fn offset(&self, e: &Element, chars: &[char], before: &[char]) -> Option<usize> {
+        if one_unit_each(before) {
+            return Some(before.len());
+        }
+        self.units(e, chars).map(|u| u.offset(before))
+    }
+
+    /// Where the caret is, for a field that says so, in the field's own units.
     fn caret(&self, e: &Element) -> Option<usize> {
         self.get(e, TEXT, "CaretOffset")
             .and_then(|v| i32::try_from(v).ok())
             .and_then(|c| usize::try_from(c).ok())
     }
 
-    /// The selection, or with none the caret, in characters as (start, length).
+    /// The selection, or with none the caret, in the field's own units as (start, length).
     fn selection(&self, e: &Element, length: usize) -> (usize, usize) {
         let n: i32 = self.bus.call(e, TEXT, "GetNSelections", &()).unwrap_or(0);
         if n > 0 {
@@ -477,10 +499,80 @@ fn added_at(before: &[char], now: Option<&str>, typed: char) -> Option<usize> {
         .find(|&i| now[i] == typed && now[..i] == before[..i] && now[i + 1..] == before[i..])
 }
 
-/// Whether every character is one unit in UTF-16 too. Toolkits differ in how they count the others,
-/// so behind one of those a caret offset can mean another place.
-fn offsets_agree(chars: &[char]) -> bool {
+/// Whether every character is one unit in UTF-16 too: then every toolkit counts them alike.
+fn one_unit_each(chars: &[char]) -> bool {
     chars.iter().all(|c| c.len_utf16() == 1)
+}
+
+/// `read` without the invisible U+FEFF that Firefox puts behind every character of two UTF-16
+/// units, so that its offsets fit its text. Left as it is unless every such character has one.
+fn without_fillers(read: String) -> String {
+    const FILLER: char = '\u{FEFF}';
+    let mut out = String::with_capacity(read.len());
+    let mut chars = read.chars();
+    let mut wide = false;
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c.len_utf16() == 2 {
+            wide = true;
+            if chars.next() != Some(FILLER) {
+                return read;
+            }
+        }
+    }
+    if wide {
+        out
+    } else {
+        read
+    }
+}
+
+/// What a field counts its offsets in. Toolkits differ: GTK counts characters, Firefox and Qt
+/// UTF-16 units, so an emoji is one there and two here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Units {
+    Characters,
+    Utf16,
+}
+
+impl Units {
+    fn offset(self, chars: &[char]) -> usize {
+        match self {
+            Units::Characters => chars.len(),
+            Units::Utf16 => chars.iter().map(|c| c.len_utf16()).sum(),
+        }
+    }
+
+    /// How many of `chars` start before `offset`.
+    fn index(self, chars: &[char], offset: usize) -> usize {
+        let mut at = 0;
+        chars
+            .iter()
+            .take_while(|c| {
+                let before = at < offset;
+                at += self.offset(std::slice::from_ref(*c));
+                before
+            })
+            .count()
+    }
+}
+
+/// The units of a field that holds `chars` and says that these are `count`.
+fn units_of(count: usize, chars: &[char]) -> Option<Units> {
+    [Units::Characters, Units::Utf16]
+        .into_iter()
+        .find(|u| u.offset(chars) == count)
+}
+
+/// Whether `c` can become one with the character before it. Backspace may take both then.
+fn joins(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{200D}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{1F1E6}'..='\u{1F1FF}'
+        | '\u{1F3FB}'..='\u{1F3FF}')
 }
 
 /// What one key sent to a field did there.
@@ -872,7 +964,15 @@ impl BackgroundInjector {
             .ok_or_else(|| Error::NeedsForeground("the field has no text".to_string()))?;
         let chars: Vec<char> = value.chars().collect();
         let length = chars.len();
-        let (start, n) = edit_range(t.selection(&field, length), length, back, forward);
+        let units = t.units(&field, &chars).unwrap_or(Units::Characters);
+        let (from, marked) = t.selection(&field, units.offset(&chars));
+        let first = units.index(&chars, from);
+        let selected = (first, units.index(&chars, from + marked) - first);
+        let (start, n) = edit_range(selected, length, back, forward);
+        let (begin, end) = (
+            units.offset(&chars[..start]),
+            units.offset(&chars[..start + n]),
+        );
         if n > 0 {
             let done: bool = t
                 .bus
@@ -880,7 +980,7 @@ impl BackgroundInjector {
                     &field,
                     EDITABLE_TEXT,
                     "DeleteText",
-                    &(start as i32, (start + n) as i32),
+                    &(begin as i32, end as i32),
                 )
                 .map_err(|e| atspi_err("DeleteText", e))?;
             if !done {
@@ -897,7 +997,7 @@ impl BackgroundInjector {
                     &field,
                     EDITABLE_TEXT,
                     "InsertText",
-                    &(start as i32, insert, insert.len() as i32),
+                    &(begin as i32, insert, insert.len() as i32),
                 )
                 .map_err(|e| atspi_err("InsertText", e))?;
             if !done {
@@ -954,7 +1054,7 @@ impl BackgroundInjector {
         }
     }
 
-    /// Puts the caret of `field` before character `at` and waits until it is there. False when it
+    /// Puts the caret of `field` at offset `at` and waits until it is there. False when it
     /// reads elsewhere in the end. A field that does not say where its caret is gets the wait only.
     fn place_caret(&self, field: &Element, at: usize) -> bool {
         let t = self.tree();
@@ -964,7 +1064,7 @@ impl BackgroundInjector {
         self.caret_stays(field, at)
     }
 
-    /// Whether the caret of `field` is read before character `at` several times in a row.
+    /// Whether the caret of `field` is read at offset `at` several times in a row.
     fn caret_stays(&self, field: &Element, at: usize) -> bool {
         let mut row = 0;
         let started = Instant::now();
@@ -1032,10 +1132,15 @@ impl BackgroundInjector {
         };
         // Backspace takes what stands before the caret, so only where the caret is really read
         // behind our character: one of ours too many is better than one of theirs gone.
+        let mut held = chars.to_vec();
+        held.insert(i, c);
+        let behind = self.tree().offset(field, &held, &held[..=i]);
+        let Some(behind) = behind.filter(|_| !joins(c)) else {
+            return Ok((Landed::Unclear, now));
+        };
         if self.tripped()
-            || !offsets_agree(&chars[..i])
-            || !self.place_caret(field, i + 1)
-            || self.tree().caret(field) != Some(i + 1)
+            || !self.place_caret(field, behind)
+            || self.tree().caret(field) != Some(behind)
         {
             return Ok((Landed::Unclear, now));
         }
@@ -1081,7 +1186,8 @@ impl BackgroundInjector {
         }
         self.focusing(field);
         // Taking the focus puts the caret at the start of the field, whatever it was before.
-        if !self.place_caret(field, start) {
+        let behind = self.tree().offset(field, chars, &chars[..start]);
+        if !behind.is_some_and(|b| self.place_caret(field, b)) {
             return if self.tripped() {
                 Ok((self.tree().text(field), false))
             } else {
@@ -1110,7 +1216,13 @@ impl BackgroundInjector {
                 match landed {
                     Landed::Right => break,
                     // The caret was moved after the first key: put back, once.
-                    Landed::TakenBack if again && self.place_caret(field, at) => {
+                    Landed::TakenBack
+                        if again
+                            && self
+                                .tree()
+                                .offset(field, &holds, &holds[..at])
+                                .is_some_and(|b| self.place_caret(field, b)) =>
+                    {
                         again = false;
                     }
                     Landed::TakenBack => return Ok((now, n > 0)),
@@ -1121,12 +1233,13 @@ impl BackgroundInjector {
             at += 1;
             typed += c.len_utf8();
             // The next key goes out only once the caret stands behind this one.
-            if typed < insert.len()
-                && offsets_agree(&holds[..at])
-                && !self.caret_stays(field, at)
-                && !self.place_caret(field, at)
-            {
-                return Ok((now, true));
+            if typed < insert.len() {
+                let behind = self.tree().offset(field, &holds, &holds[..at]);
+                if behind
+                    .is_some_and(|b| !self.caret_stays(field, b) && !self.place_caret(field, b))
+                {
+                    return Ok((now, true));
+                }
             }
         }
         let rest = &insert[typed..];
@@ -1444,7 +1557,7 @@ impl ClickWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{added_at, offsets_agree};
+    use super::{added_at, joins, units_of, without_fillers, Units};
 
     #[test]
     fn added_at_finds_one_added_character_only() {
@@ -1460,9 +1573,44 @@ mod tests {
     }
 
     #[test]
-    fn offsets_agree_up_to_a_character_of_two_units() {
-        assert!(offsets_agree(&['a', '张', 'é']));
-        assert!(!offsets_agree(&['a', '😀']));
-        assert!(offsets_agree(&[]));
+    fn a_field_tells_its_units_by_how_many_it_counts() {
+        let chars: Vec<char> = "a😀𠮷b".chars().collect();
+        assert_eq!(units_of(4, &chars), Some(Units::Characters));
+        assert_eq!(units_of(6, &chars), Some(Units::Utf16));
+        assert_eq!(units_of(5, &chars), None);
+        assert_eq!(units_of(3, &['a', '张', 'é']), Some(Units::Characters));
+    }
+
+    #[test]
+    fn units_turn_offsets_into_places_and_back() {
+        let chars: Vec<char> = "a😀𠮷b".chars().collect();
+        for (i, offset) in [0, 1, 3, 5, 6].into_iter().enumerate() {
+            assert_eq!(Units::Utf16.offset(&chars[..i]), offset);
+            assert_eq!(Units::Utf16.index(&chars, offset), i);
+            assert_eq!(Units::Characters.index(&chars, i), i);
+        }
+        // Past the end is the end.
+        assert_eq!(Units::Utf16.index(&chars, 9), 4);
+    }
+
+    #[test]
+    fn fillers_go_only_when_every_wide_character_has_one() {
+        let plain = |s: &str| without_fillers(s.to_string());
+        assert_eq!(plain("😀\u{FEFF} 你好𠮷\u{FEFF}"), "😀 你好𠮷");
+        assert_eq!(plain("😀 𠮷\u{FEFF}"), "😀 𠮷\u{FEFF}");
+        assert_eq!(plain("😀"), "😀");
+        assert_eq!(plain("a\u{FEFF}b"), "a\u{FEFF}b");
+        // One that stood in the text already stays.
+        assert_eq!(plain("😀\u{FEFF}\u{FEFF}"), "😀\u{FEFF}");
+    }
+
+    #[test]
+    fn joining_characters_are_known() {
+        for c in ['\u{200D}', '\u{FE0F}', '\u{1F1E8}', '\u{1F3FD}', '\u{0301}'] {
+            assert!(joins(c));
+        }
+        for c in ['a', '张', '😀', '𠮷'] {
+            assert!(!joins(c));
+        }
     }
 }
