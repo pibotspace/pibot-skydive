@@ -14,6 +14,8 @@ mod meant;
 mod own_input;
 mod policy;
 mod runner;
+#[cfg(any(target_os = "linux", test))]
+mod window_space;
 #[cfg(windows)]
 pub mod windows;
 

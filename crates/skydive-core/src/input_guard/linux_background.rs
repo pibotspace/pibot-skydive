@@ -29,7 +29,10 @@
 //!
 //! Positions: AT-SPI is asked in coordinates relative to the window (GTK 4 does not know where
 //! its windows are on an X11 screen), and the X client window's place on the root turns them
-//! into root coordinates, together with the shadow edge GTK 4 leaves out of its count.
+//! into root coordinates; see `window_space.rs` for how GTK 4 counts. It can name the neighbour
+//! of what is at a point, so a click, menu or drag at one goes ahead there only when every place
+//! around it that may be meant leads to the same control, or when the host said which element it
+//! means.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -46,6 +49,7 @@ use super::atspi::{has_state, Atspi, Element, ROLE_PASSWORD_TEXT};
 use super::{intern, LinuxInjector, ProbeConn};
 use crate::input_guard::background_logic::{edit_range, scroll_mark, slider_value, Rect, LINE};
 use crate::input_guard::meant::{Meant, NOT_THE_MEANT, TEXT_CHANGED};
+use crate::input_guard::window_space::{places_around, WindowSpace};
 use crate::input_guard::{
     Action, Fuse, FuseState, Injector, Modifiers, MouseButton, Point, PolicyHandle, TripReason,
 };
@@ -54,6 +58,7 @@ use crate::{Error, Result};
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const ACTION: &str = "org.a11y.atspi.Action";
+const APPLICATION: &str = "org.a11y.atspi.Application";
 const VALUE: &str = "org.a11y.atspi.Value";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
@@ -117,6 +122,8 @@ const SELECTION_CHANGED: &str = "the app changed what is selected in the field";
 const MISSING_TEXT: &str = "the field does not show the text";
 /// The text went in, but the field cannot be read.
 const UNREADABLE_TEXT: &str = "the field cannot be read";
+/// Nothing was touched: what lies at the point cannot be told from what is beside it.
+const MAYBE_NEIGHBOUR: &str = "the app does not tell exactly enough what is at that point";
 const VERIFY_POLL: Duration = Duration::from_millis(15);
 /// How often a field that changes meanwhile is asked how it counts.
 const UNITS_READS: usize = 3;
@@ -139,24 +146,36 @@ fn window_origin(conn: &RustConnection, root: Window, window: Window) -> Option<
     Some((f64::from(at.dst_x), f64::from(at.dst_y)))
 }
 
-/// The left and top width of the invisible edge (the shadow) that a window with a title bar of its
-/// own draws around itself; the X window includes it.
-fn shadow_edge(conn: &RustConnection, window: Window) -> Option<(f64, f64)> {
+/// The rectangle of a window without the invisible edge (the shadow) that one with a title bar of
+/// its own draws around itself; the X window includes it.
+fn content_rect(conn: &RustConnection, root: Window, window: Window) -> Option<Rect> {
+    let outer = window_rect(conn, root, window)?;
+    let edges = shadow_edges(conn, window).unwrap_or_default();
+    Some(without_edges(outer, &edges))
+}
+
+/// `_GTK_FRAME_EXTENTS`: the shadow's width at the left, right, top and bottom.
+fn shadow_edges(conn: &RustConnection, window: Window) -> Option<Vec<u32>> {
     let name = intern(conn, "_GTK_FRAME_EXTENTS").ok()?;
     let reply = conn
         .get_property(false, window, name, AtomEnum::CARDINAL, 0, 4)
         .ok()?
         .reply()
         .ok()?;
-    let edges: Vec<u32> = reply.value32()?.collect();
-    edge_of(&edges)
+    let edges = reply.value32()?.collect();
+    Some(edges)
 }
 
-/// Left and top of `_GTK_FRAME_EXTENTS`, which lists left, right, top and bottom.
-fn edge_of(edges: &[u32]) -> Option<(f64, f64)> {
-    match edges {
-        [left, _, top, _] => Some((f64::from(*left), f64::from(*top))),
-        _ => None,
+fn without_edges(outer: Rect, edges: &[u32]) -> Rect {
+    let [left, right, top, bottom] = *edges else {
+        return outer;
+    };
+    let [left, right, top, bottom] = [left, right, top, bottom].map(f64::from);
+    Rect {
+        x: outer.x + left,
+        y: outer.y + top,
+        width: outer.width - left - right,
+        height: outer.height - top - bottom,
     }
 }
 
@@ -257,27 +276,52 @@ impl Tree {
         })
     }
 
-    /// Where on the root window the coordinates begin that `frame`, the accessible of `window`,
-    /// tells relative to its window. GTK 4 counts from inside the shadow edge and then tells no
-    /// place on the screen at all, only (0, 0); older versions and other toolkits count from the
-    /// X window's corner.
-    fn origin(&self, x: &ProbeConn, window: Window, frame: &Element) -> Option<(f64, f64)> {
-        let (left, top) = window_origin(&x.conn, x.root, window)?;
-        let Some(edge) = shadow_edge(&x.conn, window) else {
-            return Some((left, top));
+    /// Whether GTK 4 or later draws the app of `frame`. `None` when the app does not answer.
+    fn is_gtk4(&self, frame: &Element) -> Option<bool> {
+        let app = self.bus.parent(frame).ok()??;
+        let told = |prop: &str| -> Option<String> {
+            let value: zbus::Result<OwnedValue> =
+                self.bus.call(&app, PROPERTIES, "Get", &(APPLICATION, prop));
+            match value {
+                Ok(v) => Some(String::try_from(v).unwrap_or_default()),
+                // An answer too: this toolkit has no such property.
+                Err(zbus::Error::MethodError(..)) => Some(String::new()),
+                Err(_) => None,
+            }
         };
+        if !told("ToolkitName")?.trim().eq_ignore_ascii_case("gtk") {
+            return Some(false);
+        }
+        Some(from_gtk4(&told("Version")?))
+    }
+
+    /// Where the coordinates that `frame`, the accessible of `window`, and all in it tell relative
+    /// to the window are on the root window.
+    fn space(&self, x: &ProbeConn, window: Window, frame: &Element) -> Result<WindowSpace> {
+        let no_position = || Error::InjectionFailed(format!("window {window} has no position"));
+        let corner = window_origin(&x.conn, x.root, window).ok_or_else(no_position)?;
+        let gtk4 = self.is_gtk4(frame).ok_or_else(|| {
+            Error::NeedsForeground("the app does not tell what draws it".to_string())
+        })?;
+        if !gtk4 {
+            return Ok(WindowSpace::from_corner(corner, false));
+        }
         let place: zbus::Result<(i32, i32, i32, i32)> =
             self.bus
                 .call(frame, COMPONENT, "GetExtents", &(COORD_SCREEN,));
-        Some(match place {
-            Ok((0, 0, _, _)) => (left + edge.0, top + edge.1),
-            _ => (left, top),
-        })
+        // The first versions know their place on the screen and count from the X window's corner.
+        if matches!(place, Ok((x, y, _, _)) if (x, y) != (0, 0)) {
+            return Ok(WindowSpace::from_corner(corner, true));
+        }
+        let content = content_rect(&x.conn, x.root, window).ok_or_else(no_position)?;
+        self.extents(frame)
+            .and_then(|told| WindowSpace::of_gtk4(&content, &told))
+            .ok_or_else(|| Error::NeedsForeground("the app tells another window size".to_string()))
     }
 
     /// The rectangles `e` tells on the root window: its place on the screen, where the toolkit
-    /// knows one, and its place in the window, which begins at `origin`.
-    fn places(&self, e: &Element, origin: (f64, f64)) -> Vec<Rect> {
+    /// knows one, and its place in the window.
+    fn places(&self, e: &Element, space: &WindowSpace) -> Vec<Rect> {
         let screen = self
             .bus
             .call::<_, (i32, i32, i32, i32)>(e, COMPONENT, "GetExtents", &(COORD_SCREEN,))
@@ -289,11 +333,7 @@ impl Tree {
                 width: f64::from(w),
                 height: f64::from(h),
             });
-        let inside = self.extents(e).map(|r| Rect {
-            x: r.x + origin.0,
-            y: r.y + origin.1,
-            ..r
-        });
+        let inside = self.extents(e).map(|r| space.on_screen(&r));
         screen.into_iter().chain(inside).collect()
     }
 
@@ -363,6 +403,12 @@ impl Tree {
     /// The deepest element under `frame` at `at` (window coordinates): the toolkit's own hit
     /// test level by level, or with none, a walk of the extents.
     fn element_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
+        self.told_at(frame, at)
+            .or_else(|| self.walked_at(frame, at))
+    }
+
+    /// What the toolkit's own hit test finds at `at`.
+    fn told_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
         let (x, y) = (at.0.round() as i32, at.1.round() as i32);
         let mut current = frame.clone();
         let mut asked = false;
@@ -392,12 +438,15 @@ impl Tree {
                     asked = true;
                     current = n;
                 }
-                _ => break,
+                // The app has nothing deeper there. Without its answer nobody knows.
+                Ok(_) | Err(zbus::Error::MethodError(..)) => break,
+                Err(_) => return None,
             }
         }
-        if asked {
-            return Some(current);
-        }
+        asked.then_some(current)
+    }
+
+    fn walked_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
         let started = Instant::now();
         let mut best: Option<(usize, Element)> = None;
         let mut stack = vec![(0usize, frame.clone())];
@@ -511,6 +560,31 @@ impl Tree {
                 })
                 .map(|i| i as i32)
         })
+    }
+
+    /// What a click on `e` acts on: the text field it lies in, else the nearest control.
+    fn pressed(&self, e: &Element) -> Option<Element> {
+        self.field_at(e)
+            .or_else(|| self.with_action(e, &CLICK_ACTIONS).map(|(c, _)| c))
+    }
+
+    fn field_at(&self, e: &Element) -> Option<Element> {
+        self.lineage(e, ANCESTORS)
+            .into_iter()
+            .find(|x| self.is_text_field(x))
+    }
+
+    /// The nearest control of `e` with one of the actions `names`, and the action's index.
+    fn with_action(&self, e: &Element, names: &[&str]) -> Option<(Element, i32)> {
+        self.controls(e)
+            .into_iter()
+            .find_map(|c| self.action(&c, names).map(|i| (c, i)))
+    }
+
+    fn slider_at(&self, e: &Element) -> Option<Element> {
+        self.lineage(e, 2)
+            .into_iter()
+            .find(|x| self.role(x) == ROLE_SLIDER || self.interfaces(x).iter().any(|i| i == VALUE))
     }
 
     fn do_action(&self, e: &Element, index: i32) -> Result<()> {
@@ -643,6 +717,13 @@ fn added_at(before: &[char], now: Option<&str>, typed: char) -> Option<usize> {
         .find(|&i| now[i] == typed && now[..i] == before[..i] && now[i + 1..] == before[i..])
 }
 
+/// Whether `version`, GTK's own, is 4 or later. One that cannot be read counts as such: then only
+/// what is certain is pressed.
+fn from_gtk4(version: &str) -> bool {
+    let major = version.trim().split('.').next().unwrap_or_default();
+    major.parse::<u32>().map_or(true, |major| major >= 4)
+}
+
 /// Whether every character is one unit in UTF-16 too: then every toolkit counts them alike.
 fn one_unit_each(chars: &[char]) -> bool {
     chars.iter().all(|c| c.len_utf16() == 1)
@@ -762,12 +843,8 @@ pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
             let frame = window_rect(&x.conn, x.root, w);
             let content = tree.as_ref().and_then(|t| {
                 let f = t.frame_of(pid, &title)?;
-                let (ox, oy) = t.origin(&x, w, &f)?;
-                document_of(t, &f).map(|r| Rect {
-                    x: r.x + ox,
-                    y: r.y + oy,
-                    ..r
-                })
+                let space = t.space(&x, w, &f).ok()?;
+                document_of(t, &f).map(|r| space.on_screen(&r))
             });
             WindowInfo {
                 id: w,
@@ -865,7 +942,7 @@ impl BackgroundInjector {
     }
 
     /// The tree, the window's accessible frame, and where the window is on the root.
-    fn reach(&mut self) -> Result<(&Tree, Element, (f64, f64))> {
+    fn reach(&mut self) -> Result<(&Tree, Element, WindowSpace)> {
         if self.x.is_none() {
             self.x = Some(ProbeConn::open().map_err(Error::InjectionFailed)?);
         }
@@ -890,28 +967,69 @@ impl BackgroundInjector {
             })?);
         }
         let frame = self.frame.clone().expect("found above");
-        let origin = tree.origin(x, self.window, &frame).ok_or_else(|| {
-            Error::InjectionFailed(format!("window {} has no position", self.window))
-        })?;
-        Ok((tree, frame, origin))
+        let space = tree.space(x, self.window, &frame)?;
+        Ok((tree, frame, space))
     }
 
-    fn hit(&mut self, at: Point) -> Result<(Element, (f64, f64))> {
-        let (tree, frame, origin) = self.reach()?;
-        let local = (at.x - origin.0, at.y - origin.1);
+    fn hit(&mut self, at: Point) -> Result<(Element, WindowSpace)> {
+        let (tree, frame, space) = self.reach()?;
         let e = tree
-            .element_at(&frame, local)
+            .element_at(&frame, space.inside(at))
             .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
         if tree.near_password(&e) {
             // A password field that only lies where another one was meant says nothing about that.
-            self.proven(&e, origin, at, true)?;
+            self.proven(&e, &space, at, true)?;
             return Err(Error::PolicyDenied("password field".to_string()));
         }
-        Ok((e, origin))
+        Ok((e, space))
+    }
+
+    /// Refuses `target`, found at `at`, when what is drawn there may be something else: every place
+    /// it may be told at has to lead to `target` too. An element the host named was compared with
+    /// the place it was told at, and needs none of this.
+    fn certain(
+        &self,
+        target: &Element,
+        at: Point,
+        space: &WindowSpace,
+        acts_on: impl Fn(&Tree, &Element) -> Option<Element>,
+    ) -> Result<()> {
+        if !space.vague || self.meant.is_some() {
+            return Ok(());
+        }
+        let t = self.tree();
+        let Some(frame) = self.frame.as_ref() else {
+            return Err(Error::NeedsForeground(MAYBE_NEIGHBOUR.to_string()));
+        };
+        // All at once: one after the other they would keep a click waiting.
+        let told: Vec<Option<Element>> = thread::scope(|s| {
+            let asked: Vec<_> = places_around(space.inside(at))
+                .map(|place| s.spawn(move || t.told_at(frame, place)))
+                .collect();
+            asked
+                .into_iter()
+                .map(|answer| answer.join().ok().flatten())
+                .collect()
+        });
+        let mut agreeing: Vec<Element> = Vec::new();
+        let sure = told.into_iter().all(|e| match e {
+            None => false,
+            Some(e) if agreeing.contains(&e) => true,
+            Some(e) => {
+                let leads = acts_on(t, &e).as_ref() == Some(target);
+                agreeing.push(e);
+                leads
+            }
+        });
+        if sure {
+            Ok(())
+        } else {
+            Err(Error::NeedsForeground(MAYBE_NEIGHBOUR.to_string()))
+        }
     }
 
     /// Refuses `e` unless it is or lies in the element the host means, before it is touched.
-    fn proven(&self, e: &Element, origin: (f64, f64), at: Point, password: bool) -> Result<()> {
+    fn proven(&self, e: &Element, space: &WindowSpace, at: Point, password: bool) -> Result<()> {
         let Some(meant) = &self.meant else {
             return Ok(());
         };
@@ -922,7 +1040,7 @@ impl BackgroundInjector {
         let around: Vec<Rect> = t
             .lineage(e, ANCESTORS)
             .iter()
-            .flat_map(|x| t.places(x, origin))
+            .flat_map(|x| t.places(x, space))
             .collect();
         meant.check(&around, password)?;
         match &meant.text {
@@ -986,13 +1104,15 @@ impl BackgroundInjector {
     }
 
     fn click(&mut self, at: Point) -> Result<()> {
-        let (e, origin) = self.hit(at)?;
-        let t = self.tree();
-        let line = t.lineage(&e, ANCESTORS);
-        let field = line.iter().find(|x| t.is_text_field(x)).cloned();
-        self.proven(field.as_ref().unwrap_or(&e), origin, at, false)?;
+        let (e, space) = self.hit(at)?;
+        let field = self.tree().field_at(&e);
+        self.proven(field.as_ref().unwrap_or(&e), &space, at, false)?;
         let t = self.tree();
         if let Some(field) = field {
+            self.certain(&field, at, &space, Tree::pressed)?;
+            if self.tripped() {
+                return Ok(());
+            }
             // The focus inside the window; whether the toolkit says it took it changes nothing,
             // the keys that follow go to this field either way.
             let replace = self.meant.as_ref().and_then(|m| m.replace);
@@ -1010,12 +1130,13 @@ impl BackgroundInjector {
                 Some((self.pid, self.window, field));
             return Ok(());
         }
-        let controls = t.controls(&e);
         for attempt in 0..=ACTIONS_RETRIES {
-            for c in &controls {
-                if let Some(i) = t.action(c, &CLICK_ACTIONS) {
-                    return t.do_action(c, i);
+            if let Some((c, i)) = t.with_action(&e, &CLICK_ACTIONS) {
+                self.certain(&c, at, &space, Tree::pressed)?;
+                if self.tripped() {
+                    return Ok(());
                 }
+                return t.do_action(&c, i);
             }
             if attempt == ACTIONS_RETRIES || self.tripped() {
                 break;
@@ -1030,27 +1151,28 @@ impl BackgroundInjector {
     }
 
     fn menu(&mut self, at: Point) -> Result<()> {
-        let (e, origin) = self.hit(at)?;
-        self.proven(&e, origin, at, false)?;
+        let (e, space) = self.hit(at)?;
+        self.proven(&e, &space, at, false)?;
         let t = self.tree();
-        for c in t.controls(&e) {
-            if let Some(i) = t.action(&c, &MENU_ACTIONS) {
-                return t.do_action(&c, i);
-            }
+        let (c, i) = t
+            .with_action(&e, &MENU_ACTIONS)
+            .ok_or_else(|| Error::NeedsForeground("no menu there".to_string()))?;
+        self.certain(&c, at, &space, |t, e| {
+            t.with_action(e, &MENU_ACTIONS).map(|(c, _)| c)
+        })?;
+        if self.tripped() {
+            return Ok(());
         }
-        Err(Error::NeedsForeground("no menu there".to_string()))
+        t.do_action(&c, i)
     }
 
     fn drag(&mut self, from: Point, to: Point) -> Result<()> {
-        let (e, origin) = self.hit(from)?;
+        let (e, space) = self.hit(from)?;
         let t = self.tree();
-        let slider = t
-            .lineage(&e, 2)
-            .into_iter()
-            .find(|x| t.role(x) == ROLE_SLIDER || t.interfaces(x).iter().any(|i| i == VALUE))
-            .ok_or_else(|| {
-                Error::NeedsForeground("only sliders can be dragged in the background".to_string())
-            })?;
+        let slider = t.slider_at(&e).ok_or_else(|| {
+            Error::NeedsForeground("only sliders can be dragged in the background".to_string())
+        })?;
+        self.certain(&slider, from, &space, Tree::slider_at)?;
         let number = |prop: &str| {
             t.get(&slider, VALUE, prop)
                 .and_then(|v| f64::try_from(v).ok())
@@ -1064,7 +1186,8 @@ impl BackgroundInjector {
                 "the slider has no extents or range".to_string(),
             ));
         };
-        let target = slider_value(f, to.x - origin.0, to.y - origin.1, min, max);
+        let to = space.inside(to);
+        let target = slider_value(f, to.0, to.1, min, max);
         if self.tripped() {
             return Ok(());
         }
@@ -1835,8 +1958,8 @@ impl ClickWatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        added_at, edge_of, joins, selection_after, strayed, units_of, without_fillers, Selection,
-        Units,
+        added_at, from_gtk4, joins, selection_after, strayed, units_of, without_edges,
+        without_fillers, Rect, Selection, Units,
     };
 
     #[test]
@@ -1865,10 +1988,26 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_edge_is_left_and_top_of_four() {
-        assert_eq!(edge_of(&[61, 60, 55, 67]), Some((61.0, 55.0)));
-        assert_eq!(edge_of(&[]), None);
-        assert_eq!(edge_of(&[61, 60]), None);
+    fn the_shadow_is_taken_off_on_all_four_sides() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let outer = rect(100.0, 100.0, 721.0, 422.0);
+        assert_eq!(
+            without_edges(outer, &[61, 60, 55, 67]),
+            rect(161.0, 155.0, 600.0, 300.0)
+        );
+        assert_eq!(without_edges(outer, &[]), outer);
+        assert_eq!(without_edges(outer, &[61, 60]), outer);
+    }
+
+    #[test]
+    fn only_a_known_older_version_is_not_gtk4() {
+        assert!(from_gtk4("4.22.4") && from_gtk4("5.0") && from_gtk4(""));
+        assert!(!from_gtk4("3.24.49") && !from_gtk4("2.24"));
     }
 
     #[test]
