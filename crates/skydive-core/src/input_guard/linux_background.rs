@@ -221,6 +221,15 @@ fn window_title(x: &ProbeConn, window: Window) -> String {
         .unwrap_or_default()
 }
 
+/// The top-level windows of app `pid` with their titles, topmost first.
+fn windows_of(x: &ProbeConn, pid: i32) -> Vec<(Window, String)> {
+    x.stack()
+        .into_iter()
+        .filter(|w| x.pid(*w) == Some(pid))
+        .map(|w| (w, window_title(x, w)))
+        .collect()
+}
+
 /// AT-SPI on one app, for one window.
 struct Tree {
     bus: Atspi,
@@ -237,10 +246,9 @@ impl Tree {
         self.bus.call(e, PROPERTIES, "Get", &(iface, prop)).ok()
     }
 
-    fn name(&self, e: &Element) -> String {
-        self.get(e, ACCESSIBLE, "Name")
-            .and_then(|v| String::try_from(v).ok())
-            .unwrap_or_default()
+    /// `None` when the app does not answer: it may have any name.
+    fn name(&self, e: &Element) -> Option<String> {
+        String::try_from(self.get(e, ACCESSIBLE, "Name")?).ok()
     }
 
     fn role(&self, e: &Element) -> u32 {
@@ -392,20 +400,13 @@ impl Tree {
             .any(|x| self.role(x) == ROLE_PASSWORD_TEXT)
     }
 
-    /// The accessible window of app `pid` that shows X window `window`: the frame whose name is
-    /// the window's title, or the only frame.
-    fn frame_of(&self, pid: i32, title: &str) -> Option<Element> {
+    /// The accessible window of app `pid` that shows `window`, one of its windows `own`. None when
+    /// another could be meant, or something about them is not told.
+    fn frame_of(&self, pid: i32, window: Window, own: &[(Window, String)]) -> Option<Element> {
         let app = self.bus.app_of(pid).ok()??;
-        let frames: Vec<Element> = self
-            .children(&app)
-            .into_iter()
-            .filter(|f| matches!(self.role(f), ROLE_FRAME | ROLE_WINDOW | ROLE_DIALOG))
-            .collect();
-        frames
-            .iter()
-            .find(|f| !title.is_empty() && self.name(f) == title)
-            .cloned()
-            .or_else(|| (frames.len() == 1).then(|| frames[0].clone()))
+        let tops = self.bus.children(&app).ok()?.into_iter();
+        let tops: Option<Vec<_>> = tops.map(|t| self.name(&t).map(|n| (t, n))).collect();
+        shown_as(window, own, tops?, |t| self.bus.role(t).ok())
     }
 
     /// The deepest element under `frame` at `at` (window coordinates): the toolkit's own hit
@@ -908,14 +909,13 @@ pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
         return Vec::new();
     };
     let tree = Tree::connect().ok();
-    x.stack()
-        .into_iter()
-        .filter(|w| x.pid(*w) == Some(pid))
-        .map(|w| {
-            let title = window_title(&x, w);
+    let own = windows_of(&x, pid);
+    own.iter()
+        .map(|(w, title)| {
+            let (w, title) = (*w, title.clone());
             let frame = window_rect(&x.conn, x.root, w);
             let content = tree.as_ref().and_then(|t| {
-                let f = t.frame_of(pid, &title)?;
+                let f = t.frame_of(pid, w, &own)?;
                 let space = t.space(&x, w, &f).ok()?;
                 document_of(t, &f).map(|r| space.on_screen(&r))
             });
@@ -927,6 +927,50 @@ pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
             }
         })
         .collect()
+}
+
+/// Which of an app's accessible windows `tops`, each with its name, shows `window`, one of the app's
+/// windows `own`, each with its title: the one named like the title, when no other window or
+/// accessible has it. Its role does not matter: a message box is an alert, a plain Qt widget shown
+/// as a window a filler. An app with one window may name it otherwise: its only accessible, or the
+/// only one with a window's role. None in every other case: a press in another window than the one
+/// meant hits something else.
+fn shown_as<E>(
+    window: Window,
+    own: &[(Window, String)],
+    tops: Vec<(E, String)>,
+    role: impl Fn(&E) -> Option<u32>,
+) -> Option<E> {
+    let (_, title) = own.iter().find(|(w, _)| *w == window)?;
+    let (named, rest): (Vec<_>, Vec<_>) = tops
+        .into_iter()
+        .partition(|(_, name)| !title.is_empty() && name == title);
+    if !named.is_empty() {
+        let alone = own.iter().filter(|(_, t)| t == title).count() == 1;
+        return only(named).filter(|_| alone).map(|(e, _)| e);
+    }
+    if own.len() != 1 {
+        return None;
+    }
+    if rest.len() == 1 {
+        return only(rest).map(|(e, _)| e);
+    }
+    let mut frames = Vec::new();
+    for (e, _) in rest {
+        if matches!(role(&e)?, ROLE_FRAME | ROLE_WINDOW | ROLE_DIALOG) {
+            frames.push(e);
+        }
+    }
+    only(frames)
+}
+
+/// The one element of `all`, if it has just one.
+fn only<T>(mut all: Vec<T>) -> Option<T> {
+    if all.len() == 1 {
+        all.pop()
+    } else {
+        None
+    }
 }
 
 /// `e` and its parents up to one that has none. None when a parent is not told, or the top is too
@@ -1081,8 +1125,8 @@ impl BackgroundInjector {
         }
         let tree = self.tree.as_ref().expect("connected above");
         if self.frame.is_none() {
-            let title = window_title(x, self.window);
-            self.frame = Some(tree.frame_of(self.pid, &title).ok_or_else(|| {
+            let own = windows_of(x, self.pid);
+            self.frame = Some(tree.frame_of(self.pid, self.window, &own).ok_or_else(|| {
                 Error::NeedsForeground(format!(
                     "window {} is not reachable through accessibility",
                     self.window
@@ -2081,8 +2125,8 @@ impl ClickWatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        added_at, from_gtk4, joins, nearest_to_press, pages_shown, selection_after, strayed,
-        to_the_top, units_of, without_edges, without_fillers, Rect, Selection, Units,
+        added_at, from_gtk4, joins, nearest_to_press, pages_shown, selection_after, shown_as,
+        strayed, to_the_top, units_of, without_edges, without_fillers, Rect, Selection, Units,
     };
 
     #[test]
@@ -2129,6 +2173,49 @@ mod tests {
         assert!(!outside(&[(Some(SECTION), true), page(true), window]));
         // No answer.
         assert!(!shown(&[(Some(SECTION), true), (None, false), window]));
+    }
+
+    #[test]
+    fn a_window_is_taken_only_when_no_other_can_be_meant() {
+        const ALERT: u32 = 2;
+        const FILLER: u32 = 20;
+        const MENU: u32 = 33;
+        let frame = super::ROLE_FRAME;
+        // The accessible taken for the first of the X windows titled `own`.
+        let find = |own: &[&str], tops: &[(&str, u32)]| {
+            let own: Vec<_> = (1u32..).zip(own.iter().map(|t| t.to_string())).collect();
+            let named = tops.iter().enumerate();
+            let named = named.map(|(i, (n, _))| (i, n.to_string())).collect();
+            shown_as(1, &own, named, |i| Some(tops[*i].1).filter(|r| *r != 0))
+        };
+        // By its title, whatever its role.
+        let both = [("Editor", frame), ("Save as", ALERT)];
+        assert_eq!(find(&["Save as", "Editor"], &both), Some(1));
+        assert_eq!(find(&["Editor", "Save as"], &both), Some(0));
+        let qt = [("Tool", FILLER), ("Ask", super::ROLE_DIALOG)];
+        assert_eq!(find(&["Tool", "Ask"], &qt), Some(0));
+        assert_eq!(find(&["Tool"], &[("Tool", FILLER)]), Some(0));
+        // A box without a title, or one the app does not tell of, is not the window beside it.
+        let untitled_box = [("Editor", frame), ("", ALERT)];
+        assert_eq!(find(&["", "Editor"], &untitled_box), None);
+        assert_eq!(find(&["Editor", "Editor"], &untitled_box), None);
+        assert_eq!(find(&["Save as", "Editor"], &both[..1]), None);
+        assert_eq!(find(&["save as", "Editor"], &both), None);
+        // Two of one title, on either side.
+        let twins = [("Untitled", frame), ("Untitled", frame)];
+        assert_eq!(find(&["Untitled", "Untitled"], &twins), None);
+        assert_eq!(find(&["Untitled"], &twins), None);
+        assert_eq!(find(&["Untitled", "Untitled"], &twins[..1]), None);
+        // The app's only window may have another name, with a menu beside it too.
+        assert_eq!(find(&["a.txt"], &both[..1]), Some(0));
+        assert_eq!(find(&[""], &[("", frame)]), Some(0));
+        let menu = [("", MENU), ("Page - Work", frame)];
+        assert_eq!(find(&["Page"], &menu), Some(1));
+        assert_eq!(find(&["Page"], &twins), None);
+        // Something is not told.
+        assert_eq!(find(&["Page"], &[("", 0), menu[1]]), None);
+        assert_eq!(find(&["Page"], &[]), None);
+        assert_eq!(find(&[], &both[..1]), None);
     }
 
     #[test]
