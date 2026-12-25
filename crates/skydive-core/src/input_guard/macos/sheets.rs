@@ -11,8 +11,9 @@
 
 use objc2_core_foundation::{CFRetained, CFType};
 
-use super::background::{application, list, role, window_id};
+use super::background::{application, list, list_told, role, window_id};
 use super::probe::ax_pid;
+use super::secure_scan::{attribute, string_of};
 
 type Ax = CFRetained<CFType>;
 
@@ -114,6 +115,42 @@ pub(super) fn listed_window(pid: i32, id: u32) -> Option<Ax> {
     )
 }
 
+/// What takes a click at a point of `window`: the window itself, or the last of the sheets on it.
+/// While a sheet lies on a window nothing under it does, though its elements stay in the tree.
+/// `None` when the sheet does not lie at the point (`holds`), or something is not told.
+fn takes_clicks<T>(
+    window: T,
+    children: &impl Fn(&T) -> Option<Vec<T>>,
+    sheet: &impl Fn(&T) -> Option<bool>,
+    holds: &impl Fn(&T) -> bool,
+) -> Option<T> {
+    let mut top = window;
+    for _ in 0..=DEPTH {
+        let mut on_it = Vec::new();
+        for child in children(&top)? {
+            if sheet(&child)? {
+                on_it.push(child);
+            }
+        }
+        match (on_it.pop(), on_it.is_empty()) {
+            (None, _) => return Some(top),
+            (Some(it), true) if holds(&it) => top = it,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The element of `window` of app `pid` to look in for what a click acts on; see [`takes_clicks`].
+pub(super) fn clicked_in(pid: i32, window: Ax, holds: impl Fn(&Ax) -> bool) -> Option<Ax> {
+    takes_clicks(
+        window,
+        &|e: &Ax| list_told(e, "AXChildren"),
+        &|e: &Ax| Some(string_of(&*attribute(e, "AXRole")?)? == "AXSheet"),
+        &|e: &Ax| ax_pid(e) == Some(pid) && holds(e),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,12 +222,49 @@ mod tests {
         assert_eq!(found(vec![other], 51), None);
     }
 
+    /// The id of what takes a click at a point that only the sheets `there` hold.
+    fn clicked(window: Fake, there: &[u32]) -> Option<u32> {
+        takes_clicks(
+            window,
+            &|e: &Fake| Some(e.on_it.clone()),
+            // An element without an id stands for one that does not tell its role.
+            &|e: &Fake| e.about.id.map(|_| e.about.sheet),
+            &|e: &Fake| e.about.id.is_some_and(|id| there.contains(&id)),
+        )
+        .and_then(|e| e.about.id)
+    }
+
+    #[test]
+    fn a_click_under_a_sheet_acts_on_nothing_there() {
+        let page = element(APP, 11, false, vec![]);
+        let plain = element(APP, 10, false, vec![page.clone()]);
+        assert_eq!(clicked(plain, &[]), Some(10));
+        let panel = element(APP, 21, true, vec![]);
+        let document = element(APP, 20, false, vec![page.clone(), panel.clone()]);
+        assert_eq!(clicked(document.clone(), &[21]), Some(21));
+        assert_eq!(clicked(document, &[]), None);
+        // The last of two on each other, and only where it lies.
+        let go_to = element(APP, 22, true, vec![]);
+        let under = element(APP, 21, true, vec![go_to]);
+        let nested = element(APP, 20, false, vec![page.clone(), under]);
+        assert_eq!(clicked(nested.clone(), &[21, 22]), Some(22));
+        assert_eq!(clicked(nested, &[21]), None);
+        // Two side by side: nobody knows which of them is on top.
+        let twins = element(APP, 20, false, vec![panel.clone(), panel]);
+        assert_eq!(clicked(twins, &[21]), None);
+        let mut silent = page;
+        silent.about.id = None;
+        assert_eq!(clicked(element(APP, 20, false, vec![silent]), &[]), None);
+    }
+
     #[test]
     fn a_tree_that_names_itself_ends() {
         let mut it = element(APP, 21, true, vec![]);
         for _ in 0..DEPTH * 2 {
             it = element(APP, 21, true, vec![it]);
         }
-        assert_eq!(sheets(&element(APP, 20, false, vec![it])), [21]);
+        let window = element(APP, 20, false, vec![it]);
+        assert_eq!(sheets(&window), [21]);
+        assert_eq!(clicked(window, &[21]), None);
     }
 }

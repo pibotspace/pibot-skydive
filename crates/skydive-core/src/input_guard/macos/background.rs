@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFNumber, CFRetained, CFString, CFType};
 
 use super::secure_scan::{attribute, ax_value, frame_of, string_of, Frame};
+use super::sheets::clicked_in;
 use crate::input_guard::meant::typed_over;
 use crate::input_guard::{
     Action, Fuse, Injector, Meant, Modifiers, MouseButton, Point, PolicyHandle, Rect,
@@ -204,16 +205,19 @@ pub fn release_trees() {
 }
 
 pub(super) fn list(element: &CFType, name: &'static str) -> Vec<Ax> {
-    let Some(value) = attribute(element, name) else {
-        return Vec::new();
-    };
+    list_told(element, name).unwrap_or_default()
+}
+
+/// The same; `None` when the element does not tell.
+pub(super) fn list_told(element: &CFType, name: &'static str) -> Option<Vec<Ax>> {
+    let value = attribute(element, name)?;
     // SAFETY: CFGetTypeID accepts any CF object.
     if unsafe { CFGetTypeID(&value) != CFArrayGetTypeID() } {
-        return Vec::new();
+        return None;
     }
     // SAFETY: the type id says it is an array of CF objects.
     let array: &CFArray<CFType> = unsafe { &*(&*value as *const CFType).cast::<CFArray<CFType>>() };
-    array.to_vec()
+    Some(array.to_vec())
 }
 
 fn actions(element: &CFType) -> Vec<String> {
@@ -654,6 +658,13 @@ impl BackgroundInjector {
 
     fn hit(&mut self, at: Point) -> Result<Ax> {
         let window = self.window()?;
+        // The deepest element at a point can be one of the document, under the sheet drawn there.
+        let window = clicked_in(self.pid, window, |sheet| {
+            frame_of(sheet).is_some_and(|f| contains(f, at))
+        })
+        .ok_or_else(|| {
+            Error::NeedsForeground("a sheet on the window takes the clicks".to_string())
+        })?;
         let element = element_at(&window, at)
             .ok_or_else(|| Error::NeedsForeground(format!("no element at ({}, {})", at.x, at.y)))?;
         if near_secure(&element) {
