@@ -122,6 +122,8 @@ const KEYS_WITHIN: Duration = Duration::from_secs(5);
 const CARET_SETTLE: Duration = Duration::from_millis(60);
 /// How often in a row the caret has to be read in its place.
 const CARET_READS: usize = 3;
+/// The text is in the field, and the next one could go to a wrong place in it.
+const CARET_UNTOLD: &str = "the text is there, but the field does not tell where the caret is";
 /// Nothing was written: with a selection nobody knows of, it could replace what is there.
 const SELECTION_UNTOLD: &str = "the field does not tell what is selected in it";
 /// Nothing was written: the app selected something else as the field got the focus.
@@ -290,6 +292,13 @@ impl Tree {
             width: f64::from(w),
             height: f64::from(h),
         })
+    }
+
+    /// The name of what draws the app of `frame`. `None` when the app does not tell it, also when it
+    /// answers with an error.
+    fn toolkit(&self, frame: &Element) -> Option<String> {
+        let app = self.bus.parent(frame).ok()??;
+        String::try_from(self.get(&app, APPLICATION, "ToolkitName")?).ok()
     }
 
     /// Whether GTK 4 or later draws the app of `frame`. `None` when the app does not answer.
@@ -861,6 +870,16 @@ fn units_of(count: usize, chars: &[char]) -> Option<Units> {
     [Units::Characters, Units::Utf16]
         .into_iter()
         .find(|u| u.offset(chars) == count)
+}
+
+/// The length `InsertText` takes with `text`: bytes, but UTF-16 units in Qt, which filled up a longer
+/// one with what lay behind the text (measured). `None` when `toolkit` is not told.
+fn insert_length(text: &str, toolkit: Option<&str>) -> Option<usize> {
+    Some(if toolkit?.trim().eq_ignore_ascii_case("qt") {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    })
 }
 
 /// Whether the caret a field tells is worth putting back: it moved since it read `earlier`, and to
@@ -1503,6 +1522,14 @@ impl BackgroundInjector {
             units.offset(&chars[..start]),
             units.offset(&chars[..start + n]),
         );
+        let size = if insert.is_ascii() {
+            insert.len()
+        } else {
+            let toolkit = self.frame.as_ref().and_then(|f| t.toolkit(f));
+            insert_length(insert, toolkit.as_deref()).ok_or_else(|| {
+                Error::NeedsForeground("the app does not tell what draws it".to_string())
+            })?
+        };
         if n > 0 {
             let done: bool = t
                 .bus
@@ -1520,14 +1547,13 @@ impl BackgroundInjector {
             }
         }
         if !insert.is_empty() {
-            // ATK takes the length in bytes.
             let done: bool = t
                 .bus
                 .call(
                     &field,
                     EDITABLE_TEXT,
                     "InsertText",
-                    &(begin as i32, insert, insert.len() as i32),
+                    &(begin as i32, insert, size as i32),
                 )
                 .map_err(|e| atspi_err("InsertText", e))?;
             if !done {
@@ -1583,7 +1609,13 @@ impl BackgroundInjector {
                         insert.replace("\r\n", "\n")
                     };
                     let added: Vec<char> = shown.chars().collect();
-                    let behind = begin + units.offset(&added);
+                    // Asked anew: a field without an emoji did not show how it counts one, and one
+                    // place too early the next text went between two characters (Qt, measured).
+                    let held: Vec<char> = got.chars().collect();
+                    let behind = held
+                        .get(..start + added.len())
+                        .and_then(|before| self.tree().offset(&field, &held, before))
+                        .ok_or(Error::Unconfirmed(CARET_UNTOLD))?;
                     let _: zbus::Result<bool> =
                         self.tree()
                             .bus
@@ -2125,8 +2157,9 @@ impl ClickWatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        added_at, from_gtk4, joins, nearest_to_press, pages_shown, selection_after, shown_as,
-        strayed, to_the_top, units_of, without_edges, without_fillers, Rect, Selection, Units,
+        added_at, from_gtk4, insert_length, joins, nearest_to_press, pages_shown, selection_after,
+        shown_as, strayed, to_the_top, units_of, without_edges, without_fillers, Rect, Selection,
+        Units,
     };
 
     #[test]
@@ -2173,6 +2206,15 @@ mod tests {
         assert!(!outside(&[(Some(SECTION), true), page(true), window]));
         // No answer.
         assert!(!shown(&[(Some(SECTION), true), (None, false), window]));
+    }
+
+    #[test]
+    fn the_length_of_a_text_is_counted_as_the_toolkit_does() {
+        assert_eq!(insert_length("你好", Some("Qt")), Some(2));
+        assert_eq!(insert_length("a🙂b", Some("qt")), Some(4));
+        assert_eq!(insert_length("你好", Some("gtk")), Some(6));
+        assert_eq!(insert_length("你好", Some("")), Some(6));
+        assert_eq!(insert_length("你好", None), None);
     }
 
     #[test]
