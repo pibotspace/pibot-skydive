@@ -24,8 +24,10 @@ Pi Bot (Electron)
 - Without the module, the host keeps working on its existing paths. Missing the module and
   missing the Input Monitoring permission lead to the same fallback.
 
-The workspace has two crates: `skydive-core` (pure Rust, testable without Node) and
-`skydive-napi` (a thin napi-rs binding). `skydive-core` does not depend on napi.
+The workspace has three crates. `skydive-core` is pure Rust and does not depend on napi; its
+`engine::Engine` puts listener, fuses, grants and batches behind one handle. Two thin layers sit on
+it: `skydive-napi`, the Node module, and `skydive-cli`, the `skydive` program, which speaks JSON
+lines on stdin and stdout for hosts in other languages. Both offer the same calls.
 
 ## Design goals
 
@@ -193,7 +195,9 @@ not using, without changing the front app or moving the pointer.
 
 The event tap, the Windows hooks and the capture callbacks run on threads the engine owns.
 Events reach JavaScript through napi thread-safe functions. Blocking calls (`runBatch`,
-`waitForTrip`) run on the libuv thread pool, so the host's event loop never blocks.
+`waitForTrip`) run on the libuv thread pool, so the host's event loop never blocks. The `skydive`
+program runs them on threads of their own, so it can take a `trip` while a batch is running, and
+writes from one more thread, so a host that reads slowly doesn't hold up the next request.
 
 ## Permissions
 

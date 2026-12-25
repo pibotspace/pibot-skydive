@@ -4,7 +4,8 @@
 the person touches the mouse or keyboard, injects tagged input at native speed with safety checks
 before every event, works in background windows without taking the desktop, and streams only the
 windows the person granted. Rust core for macOS, Windows and Linux (X11), usable from Rust, Node.js
-and, over a small JSON bridge, any other language. Built for Pi Bot; nothing in it depends on Pi Bot.
+and, as a small program that speaks JSON, any other language. Built for Pi Bot; nothing in it
+depends on Pi Bot.
 
 [English](README.md) · [中文](README.zh-CN.md)
 
@@ -40,17 +41,11 @@ window covering the target. Wayland is not supported.
 |---|---|
 | Rust | the `skydive-core` crate, no Node involved |
 | JavaScript or TypeScript (Node.js, Electron) | the `skydive.node` module |
-| Python, Go, Swift, C#, Java, anything else | [`examples/bridge.mjs`](examples/bridge.mjs), a child process that speaks JSON lines; needs Node.js |
+| Python, Go, Swift, C#, Java, anything else | the `skydive` program, one JSON message per line, no Node.js |
 
-There are no packages on crates.io or npm and no prebuilt modules yet, and the API can still change
-before 1.0: build from source and pin a commit. Rust 1.85 or newer is needed.
-
-```bash
-cargo build --release -p skydive-napi
-cp target/release/libskydive_napi.dylib skydive.node    # macOS
-cp target/release/libskydive_napi.so skydive.node       # Linux
-copy target\release\skydive_napi.dll skydive.node       # Windows
-```
+Only the Node.js module needs Node.js. There are no packages on crates.io or npm and no prebuilt
+binaries yet, and the API can still change before 1.0: build from source and pin a commit. Rust 1.85
+or newer is needed.
 
 ### Rust
 
@@ -59,19 +54,31 @@ copy target\release\skydive_napi.dll skydive.node       # Windows
 skydive-core = { git = "https://github.com/pibotspace/pibot-skydive", rev = "<commit>" }
 ```
 
-[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) is a complete program: listener,
-fuse, grants, a batch and its report. Run it with
-`cargo run -p skydive-core --example guarded_batch`.
+[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) is a complete program: grants,
+listener, batches and their reports. Run it with
+`cargo run -p skydive-core --example guarded_batch`. `engine::Engine` is all most hosts need; its
+parts (fuse, injectors, safety probes) are in `input_guard`.
 
 ### Node.js and Electron
+
+```bash
+cargo build --release -p skydive-napi
+cp target/release/libskydive_napi.dylib skydive.node    # macOS
+cp target/release/libskydive_napi.so skydive.node       # Linux
+copy target\release\skydive_napi.dll skydive.node       # Windows
+```
 
 Load `skydive.node` with `require`; the calls are listed under [JavaScript API](#javascript-api). In
 Electron, load it in a UtilityProcess rather than in the main process.
 
 ### Any other language
 
-Start the bridge as a child process, write one request per line to its stdin and read one answer
-per line from its stdout:
+```bash
+cargo build --release -p skydive-cli    # target/release/skydive, on Windows skydive.exe
+```
+
+Start the program as a child process, write one request per line to its stdin and read one answer
+per line from its stdout. Its arguments are the pids of your own overlay windows, if you have any.
 
 ```
 → {"id":1,"method":"start"}
@@ -82,17 +89,23 @@ per line from its stdout:
 ← {"id":3,"result":{"executed":1,"total":1,"outcome":"completed"}}
 ```
 
-Methods and parameters are those of the JavaScript API, with actions as a JSON array. Requests run
-side by side, so `trip` stops a batch that is still running; match answers by `id`. The engine
-stops when stdin closes. [`client.py`](examples/client.py) is a client in plain Python that ports
-easily:
+It has every call of the [JavaScript API](#javascript-api), with the same names, parameters and
+answers. Three things differ, because a line of JSON can't hold them:
+
+- Actions, reports and the element a background batch is meant for are JSON, not text.
+- A capture has a number instead of an object. `startCapture(options, frames)` returns it as
+  `session`, and it comes first in `captureInfo`, `updateCapture`, `snapshot`, `snapshotImage` and
+  `stopCapture`. With `frames` true, every frame is a line of its own without an `id`:
+  `{"event":"frame","session":1,"kind":"delta","width":…,"height":…,"regions":[…]}`.
+- Pixels and pictures (`data`) are Base64.
+
+Batches and other calls that wait run side by side, so `trip` stops a batch that is still running;
+match answers by `id`. The program ends when stdin closes, so it doesn't outlive its host.
+[`client.py`](examples/client.py) is a client in plain Python that ports easily:
 
 ```bash
-python3 examples/client.py path/to/skydive.node
+python3 examples/client.py target/release/skydive
 ```
-
-The bridge covers input and background windows. Live capture is available from Rust and Node.js
-only.
 
 ### What the host has to do
 
@@ -164,6 +177,15 @@ session.stop();
 const display = displayAt(x, y);        // the display under a point, for start({ displayId })
 ```
 
+Other calls of the module:
+
+```js
+await setSoundOutput({ volume: 40 });   // { before, after }, each { name, volume, muted }
+await soundOutput();                    // the default output as it is now
+// macOS: the password fields of a window, so that a host can keep them out of what it stores
+await secureFrames(pid, { id: win.id }, 5000, 200);     // at most 5000 nodes and 200 ms
+```
+
 On Windows and Linux, `WindowCapture` streams one granted window the same way; there
 `snapshotImage({ region })` takes window pixels.
 
@@ -210,9 +232,11 @@ The macOS end-to-end tests need Input Monitoring for the terminal, and on macOS 
 
 ```
 crates/skydive-core/   Rust core: input_guard (fuse, arbiter, injectors, background, safety
-                       probes), capture (streams, diffs, latest frame), protocol
+                       probes), capture (streams, diffs, latest frame), levels (volume),
+                       protocol, and engine, which puts them behind one handle
 crates/skydive-napi/   Node-API binding (skydive.node)
-examples/              JSON bridge for other languages, Python client
+crates/skydive-cli/    The skydive program: JSON lines, for hosts in other languages
+examples/              Python client
 scripts/               checks, real-app matrix, VM helpers, demo
 bench/suite/           desktop task suite for computer-use agents
 docs/                  architecture and task suite (English and Chinese)

@@ -1,22 +1,20 @@
-"""Use the engine from Python (standard library only), through bridge.mjs.
+"""Use the engine from Python (standard library only), through the skydive program.
 
-    python3 examples/client.py path/to/skydive.node
+    python3 examples/client.py path/to/skydive
 
 Sends no mouse or keyboard input: it runs a pause, and shows that an app without a grant is refused.
 Keep your hands off mouse and keyboard while it runs, because your input stops a batch.
 """
 
 import json
-import pathlib
 import subprocess
 import sys
 
 
 class Skydive:
-    def __init__(self, module, *overlay_pids):
-        bridge = pathlib.Path(__file__).with_name("bridge.mjs")
+    def __init__(self, program, *overlay_pids):
         self._process = subprocess.Popen(
-            ["node", str(bridge), module, *map(str, overlay_pids)],
+            [program, *map(str, overlay_pids)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             encoding="utf-8",
@@ -30,10 +28,13 @@ class Skydive:
         request = {"id": self._id, "method": method, "params": params}
         self._process.stdin.write(json.dumps(request) + "\n")
         self._process.stdin.flush()
-        line = self._process.stdout.readline()
-        if not line:
-            raise RuntimeError("the engine process ended")
-        answer = json.loads(line)
+        while True:
+            line = self._process.stdout.readline()
+            if not line:
+                raise RuntimeError("the engine process ended")
+            answer = json.loads(line)
+            if answer.get("id") == self._id:  # frames of a capture come without an id
+                break
         if "error" in answer:
             raise RuntimeError(answer["error"])
         return answer["result"]

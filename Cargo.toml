@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/skydive-core", "crates/skydive-napi"]
+members = ["crates/skydive-core", "crates/skydive-napi", "crates/skydive-cli"]
 
 [workspace.package]
 version = "0.1.0"

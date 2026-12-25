@@ -945,6 +945,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "skydive-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "skydive-core",
+]
+
+[[package]]
 name = "skydive-core"
 version = "0.1.0"
 dependencies = [

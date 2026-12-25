@@ -1,6 +1,6 @@
 # PiBot Skydive
 
-**给会操作电脑的智能体用的原生实时层。** 人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心支持 macOS、Windows 和 Linux（X11）；Rust 和 Node.js 可以直接用，其他语言通过一个很小的 JSON 桥接程序接入。它为 Pi Bot 而写，但不依赖 Pi Bot。
+**给会操作电脑的智能体用的原生实时层。** 人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心支持 macOS、Windows 和 Linux（X11）；Rust 和 Node.js 可以直接用，其他语言通过一个收发 JSON 的小程序接入。它为 Pi Bot 而写，但不依赖 Pi Bot。
 
 [English](README.md) · [中文](README.zh-CN.md)
 
@@ -26,16 +26,9 @@
 |---|---|
 | Rust | 直接用 `skydive-core`，不需要 Node |
 | JavaScript 或 TypeScript（Node.js、Electron） | `skydive.node` 模块 |
-| Python、Go、Swift、C#、Java 等其他语言 | [`examples/bridge.mjs`](examples/bridge.mjs)，一个按行收发 JSON 的子进程，需要 Node.js |
+| Python、Go、Swift、C#、Java 等其他语言 | `skydive` 程序，每行一条 JSON，不需要 Node.js |
 
-目前没有发布到 crates.io 或 npm，也没有编译好的模块；1.0 之前接口还可能变。请从源码编译，并固定到某个提交。需要 Rust 1.85 或更新版本。
-
-```bash
-cargo build --release -p skydive-napi
-cp target/release/libskydive_napi.dylib skydive.node    # macOS
-cp target/release/libskydive_napi.so skydive.node       # Linux
-copy target\release\skydive_napi.dll skydive.node       # Windows
-```
+只有 Node.js 模块需要 Node.js。目前没有发布到 crates.io 或 npm，也没有编译好的文件；1.0 之前接口还可能变。请从源码编译，并固定到某个提交。需要 Rust 1.85 或更新版本。
 
 ### Rust
 
@@ -44,15 +37,26 @@ copy target\release\skydive_napi.dll skydive.node       # Windows
 skydive-core = { git = "https://github.com/pibotspace/pibot-skydive", rev = "<提交号>" }
 ```
 
-[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) 是一个完整的程序，包含监听、熔断、授权、动作批和报告。运行：`cargo run -p skydive-core --example guarded_batch`。
+[`guarded_batch.rs`](crates/skydive-core/examples/guarded_batch.rs) 是一个完整的程序，包含授权、监听、动作批和报告。运行：`cargo run -p skydive-core --example guarded_batch`。多数宿主只需要 `engine::Engine`；它的各个部件（熔断、注入、安全探针）在 `input_guard` 里。
 
 ### Node.js 和 Electron
+
+```bash
+cargo build --release -p skydive-napi
+cp target/release/libskydive_napi.dylib skydive.node    # macOS
+cp target/release/libskydive_napi.so skydive.node       # Linux
+copy target\release\skydive_napi.dll skydive.node       # Windows
+```
 
 用 `require` 加载 `skydive.node`，接口见下面的 [JavaScript 接口](#javascript-接口)。在 Electron 里请放进 UtilityProcess，不要放在主进程。
 
 ### 其他语言
 
-把桥接程序作为子进程启动，往它的标准输入每行写一个请求，从标准输出每行读一个回答：
+```bash
+cargo build --release -p skydive-cli    # target/release/skydive，Windows 上是 skydive.exe
+```
+
+把这个程序作为子进程启动，往它的标准输入每行写一个请求，从标准输出每行读一个回答。如果你有自己的浮层窗口，把它们的进程号作为启动参数。
 
 ```
 → {"id":1,"method":"start"}
@@ -63,13 +67,17 @@ skydive-core = { git = "https://github.com/pibotspace/pibot-skydive", rev = "<�
 ← {"id":3,"result":{"executed":1,"total":1,"outcome":"completed"}}
 ```
 
-方法和参数与 JavaScript 接口相同，动作直接写成 JSON 数组。请求可以同时进行，所以动作批还在跑时可以用 `trip` 让它停下；回答按 `id` 对应。标准输入一关闭，引擎就停止。[`client.py`](examples/client.py) 是只用 Python 标准库写的客户端，很容易改写成别的语言：
+它包含 [JavaScript 接口](#javascript-接口)的全部调用，名称、参数和回答都相同。只有三处不同，因为一行 JSON 装不下：
+
+- 动作、报告和后台动作批所指的元素直接写成 JSON，不是文本。
+- 采流用编号代替对象。`startCapture(options, frames)` 在 `session` 里返回编号，`captureInfo`、`updateCapture`、`snapshot`、`snapshotImage` 和 `stopCapture` 的第一个参数就是它。`frames` 为 true 时，每一帧单独占一行，没有 `id`：`{"event":"frame","session":1,"kind":"delta","width":…,"height":…,"regions":[…]}`。
+- 像素和图片（`data`）用 Base64。
+
+动作批和其他要等待的调用可以同时进行，所以动作批还在跑时可以用 `trip` 让它停下；回答按 `id` 对应。标准输入一关闭，程序就退出，不会比宿主活得更久。[`client.py`](examples/client.py) 是只用 Python 标准库写的客户端，很容易改写成别的语言：
 
 ```bash
-python3 examples/client.py path/to/skydive.node
+python3 examples/client.py target/release/skydive
 ```
-
-桥接程序包含输入和后台窗口操作。实时采流目前只能从 Rust 和 Node.js 使用。
 
 ### 宿主程序要负责的事
 
@@ -132,6 +140,15 @@ session.update([pid, otherPid]);        // 授权变化时换过滤条件，不�
 session.stop();
 ```
 
+模块的其他调用：
+
+```js
+await setSoundOutput({ volume: 40 });   // { before, after }，各是 { name, volume, muted }
+await soundOutput();                    // 当前默认的声音输出
+// macOS：窗口里密码框的位置，宿主可以据此不保存这些内容
+await secureFrames(pid, { id: win.id }, 5000, 200);     // 最多 5000 个节点、200 毫秒
+```
+
 Windows 和 Linux 上用 `WindowCapture` 按同样方式采集单个授权窗口，那里 `snapshotImage({ region })` 用的是窗口像素坐标。
 
 JPEG 编码用的是 [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder)，它部分基于 Independent JPEG Group 的工作。
@@ -169,9 +186,11 @@ macOS 端到端测试需要给终端授予“输入监控”；在 macOS 27.3 �
 
 ```
 crates/skydive-core/   Rust 核心：input_guard（熔断、仲裁、注入、后台操作、安全探针）、
-                       capture（采流、帧差、最新帧）、protocol
+                       capture（采流、帧差、最新帧）、levels（音量）、protocol，
+                       以及把它们收在一个对象里的 engine
 crates/skydive-napi/   Node-API 绑定（skydive.node）
-examples/              供其他语言使用的 JSON 桥接程序、Python 客户端
+crates/skydive-cli/    skydive 程序：按行收发 JSON，供其他语言的宿主使用
+examples/              Python 客户端
 scripts/               检查脚本、真实应用测试、虚拟机工具、演示
 bench/suite/           电脑操作智能体的桌面任务集
 docs/                  架构文档和桌面任务集（中英文）

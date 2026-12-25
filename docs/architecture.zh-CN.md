@@ -19,7 +19,7 @@ Pi Bot（Electron）
 - 授权、审批、审计和界面都留在宿主里。引擎收到一份已授权进程的快照，其余一律拒绝。
 - 没有这个模块时，宿主照常走原来的路径。缺模块和缺“输入监控”权限走的是同一条回退分支。
 
-工作区有两个 crate：`skydive-core`（纯 Rust，不需要 Node 就能测试）和 `skydive-napi`（很薄的 napi-rs 绑定）。`skydive-core` 不依赖 napi。
+工作区有三个 crate。`skydive-core` 是纯 Rust，不依赖 napi；其中的 `engine::Engine` 把监听、熔断、授权和动作批收在一个对象里。上面有两个很薄的外层：`skydive-napi` 是 Node 模块；`skydive-cli` 是 `skydive` 程序，通过标准输入输出按行收发 JSON，供其他语言的宿主使用。两者提供相同的调用。
 
 ## 设计目标
 
@@ -109,7 +109,7 @@ Pi Bot（Electron）
 
 ## 线程
 
-事件监听、Windows 钩子和采流回调都跑在引擎自己的线程上，通过 napi 的 threadsafe function 把事件送回 JavaScript。阻塞调用（`runBatch`、`waitForTrip`）跑在 libuv 线程池上，不会阻塞宿主的事件循环。
+事件监听、Windows 钩子和采流回调都跑在引擎自己的线程上，通过 napi 的 threadsafe function 把事件送回 JavaScript。阻塞调用（`runBatch`、`waitForTrip`）跑在 libuv 线程池上，不会阻塞宿主的事件循环。`skydive` 程序让它们各用一个线程，所以动作批还在跑时也能收到 `trip`；写出回答另用一个线程，宿主读得慢也不会耽误下一个请求。
 
 ## 权限
 

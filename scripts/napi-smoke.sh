@@ -13,7 +13,7 @@ OUT=target/debug/skydive.node
 cp "$LIB" "$OUT"
 node scripts/napi-smoke.mjs "$PWD/$OUT"
 node scripts/capture-smoke.mjs "$PWD/$OUT"
-# 其他语言用的桥接程序：一问一答，标准输入关闭后自行退出。
-ANSWER=$(printf '{"id":1,"method":"state"}\n' | node examples/bridge.mjs "$OUT")
-[ "$ANSWER" = '{"id":1,"result":"armed"}' ] || { echo "桥接程序回答不对：$ANSWER" >&2; exit 1; }
-echo "bridge smoke test passed"
+
+# 同一套检查再跑一遍 skydive 程序：它的行为要与模块一致
+cargo build -p skydive-cli
+SKYDIVE_PROGRAM="$PWD/target/debug/skydive" node scripts/napi-smoke.mjs "$PWD/scripts/program.cjs"
