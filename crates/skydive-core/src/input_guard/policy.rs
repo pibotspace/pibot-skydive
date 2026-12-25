@@ -22,6 +22,12 @@ pub trait SafetyProbe {
     fn passes_through(&self, _at: Point, _granted: &dyn Fn(i32) -> bool) -> bool {
         false
     }
+    /// Why input at `at` would miss the window it is meant for although the app under the point is
+    /// granted: another window of that app lies there. Asked last, before anything is sent. A
+    /// probe that knows only the app keeps this default.
+    fn other_window_at(&self, _at: Point) -> Option<String> {
+        None
+    }
     /// PID of the app that currently receives keyboard input.
     fn frontmost_pid(&self) -> Option<i32>;
     /// Whether secure keyboard entry (e.g. a focused password field) is active.
@@ -100,7 +106,8 @@ impl PolicyHandle {
 }
 
 /// Returns `Err(PolicyDenied)` unless the topmost window under `at` belongs to
-/// a granted process, or provably lets the click through to one.
+/// a granted process, or provably lets the click through to one, and is the window meant as far
+/// as the probe knows that.
 fn check_point(policy: &Policy, probe: &impl SafetyProbe, at: Point) -> Result<()> {
     let pid = probe
         .window_owner_at(at)
@@ -108,7 +115,10 @@ fn check_point(policy: &Policy, probe: &impl SafetyProbe, at: Point) -> Result<(
     if !policy.allows(pid) && !probe.passes_through(at, &|under| policy.allows(under)) {
         return Err(Error::PolicyDenied(format!("pid {pid} not granted")));
     }
-    Ok(())
+    match probe.other_window_at(at) {
+        Some(why) => Err(Error::PolicyDenied(why)),
+        None => Ok(()),
+    }
 }
 
 /// Returns `Err(PolicyDenied)` unless secure input is inactive and the

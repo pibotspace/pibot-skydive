@@ -315,3 +315,59 @@ fn a_window_that_lets_the_click_through_does_not_refuse_it() {
         "pid 2 not granted"
     );
 }
+
+/// Every window is of pid 1; from x = 100 on it is a dialog of the window meant.
+struct UnderADialog;
+
+impl SafetyProbe for UnderADialog {
+    fn window_owner_at(&self, _at: Point) -> Option<i32> {
+        Some(1)
+    }
+    fn other_window_at(&self, at: Point) -> Option<String> {
+        (at.x >= 100.0).then(|| "a dialog".to_string())
+    }
+    fn frontmost_pid(&self) -> Option<i32> {
+        Some(1)
+    }
+    fn secure_input_active(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn another_window_of_a_granted_app_takes_no_pointer_input() {
+    let policy = Policy::new([1]);
+    let drag = |from: f64, to: f64| Action::Drag {
+        from: p(from),
+        to: p(to),
+        button: MouseButton::Left,
+    };
+    let scroll = |x: f64| Action::Scroll {
+        at: p(x),
+        dx: 0,
+        dy: 1,
+    };
+    for ok in [click(50.0), scroll(50.0), drag(50.0, 60.0), key()] {
+        assert!(check_action(&policy, &UnderADialog, &ok).is_ok());
+    }
+    for refused in [
+        Action::MoveTo(p(150.0)),
+        click(150.0),
+        scroll(150.0),
+        drag(50.0, 150.0),
+        drag(150.0, 50.0),
+    ] {
+        assert_eq!(
+            denied(check_action(&policy, &UnderADialog, &refused)),
+            "a dialog"
+        );
+    }
+    assert_eq!(
+        denied(check_action(
+            &Policy::new([3]),
+            &UnderADialog,
+            &click(150.0)
+        )),
+        "pid 1 not granted"
+    );
+}

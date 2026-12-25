@@ -61,19 +61,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
     GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WS_EX_TRANSPARENT,
+    WindowFromPoint, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL, WM_NULL,
 };
 
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
+use super::background_logic::stands_alone;
 use super::fuse::TripReason;
 use super::{
     Action, Fuse, Injector, Modifiers, MouseButton, OwnInput, Point, SafetyProbe, INJECT_MAGIC,
@@ -1552,10 +1553,26 @@ fn contains(r: &RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
+/// The owner of `window`, that one's owner, and so on. A chain is short; the limit is for one that
+/// changes under the walk.
+fn owners_of(window: HWND) -> Vec<u32> {
+    let next = |h: &HWND| {
+        unsafe { GetWindow(*h, GW_OWNER) }
+            .ok()
+            .filter(|owner| !owner.is_invalid())
+    };
+    std::iter::successors(next(&window), next)
+        .take(16)
+        .map(|h| h.0 as usize as u32)
+        .collect()
+}
+
 /// Hit-testing and focus checks for [`GuardedInjector`](super::GuardedInjector).
 #[derive(Debug, Default)]
 pub struct WinSafetyProbe {
     overlay_pids: HashSet<i32>,
+    /// See [`Self::for_window`].
+    meant: Option<u32>,
 }
 
 impl WinSafetyProbe {
@@ -1563,11 +1580,35 @@ impl WinSafetyProbe {
     pub fn new(overlay_pids: impl IntoIterator<Item = i32>) -> Self {
         Self {
             overlay_pids: overlay_pids.into_iter().collect(),
+            meant: None,
         }
     }
 
+    /// Pointer input is meant for `window`, a top-level window: a point where one of its dialogs
+    /// lies is refused. Its menus and lists are parts of it and stay allowed.
+    pub fn for_window(mut self, window: u32) -> Self {
+        self.meant = Some(window);
+        self
+    }
+
+    /// The top-level window under `at`, our own overlays left out.
+    fn window_at(&self, at: Point) -> Option<HWND> {
+        per_monitor_dpi();
+        let p = to_point(at);
+        let hit = unsafe { WindowFromPoint(p) };
+        if hit.is_invalid() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let root = if root.is_invalid() { hit } else { root };
+        if !self.overlay_pids.contains(&window_pid(root)?) {
+            return Some(root);
+        }
+        self.below(root, p)
+    }
+
     /// The next visible top-level window under `p` below `start` in z-order.
-    fn below(&self, start: HWND, p: POINT) -> Option<i32> {
+    fn below(&self, start: HWND, p: POINT) -> Option<HWND> {
         let mut hwnd = unsafe { GetWindow(start, GW_HWNDNEXT) }.ok()?;
         for _ in 0..4096 {
             if hwnd.is_invalid() {
@@ -1581,7 +1622,7 @@ impl WinSafetyProbe {
             if usable && frame(hwnd).is_some_and(|r| contains(&r, p)) {
                 if let Some(pid) = window_pid(hwnd) {
                     if !self.overlay_pids.contains(&pid) {
-                        return Some(pid);
+                        return Some(hwnd);
                     }
                 }
             }
@@ -1616,19 +1657,22 @@ fn focused_is_password() -> windows::core::Result<bool> {
 
 impl SafetyProbe for WinSafetyProbe {
     fn window_owner_at(&self, at: Point) -> Option<i32> {
-        per_monitor_dpi();
-        let p = to_point(at);
-        let hit = unsafe { WindowFromPoint(p) };
-        if hit.is_invalid() {
-            return None;
+        window_pid(self.window_at(at)?)
+    }
+
+    fn other_window_at(&self, at: Point) -> Option<String> {
+        let meant = self.meant?;
+        let Some(top) = self.window_at(at) else {
+            return Some(format!("no window at ({}, {})", at.x, at.y));
+        };
+        let owners = owners_of(top);
+        // Read after the owners: a window that still has a style had its owner then, too.
+        let style = unsafe { GetWindowLongW(top, GWL_STYLE) } as u32;
+        if style == 0 {
+            return Some("the window at that point cannot be read".to_string());
         }
-        let root = unsafe { GetAncestor(hit, GA_ROOT) };
-        let root = if root.is_invalid() { hit } else { root };
-        let pid = window_pid(root)?;
-        if !self.overlay_pids.contains(&pid) {
-            return Some(pid);
-        }
-        self.below(root, p)
+        stands_alone(&owners, meant, style)
+            .then(|| format!("a dialog of window {meant} lies over that point"))
     }
 
     fn frontmost_pid(&self) -> Option<i32> {

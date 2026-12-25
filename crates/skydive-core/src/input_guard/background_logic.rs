@@ -134,6 +134,18 @@ pub fn slider_value(frame: Rect, x: f64, y: f64, min: f64, max: f64) -> f64 {
     min + (max - min) * fraction.clamp(0.0, 1.0)
 }
 
+/// `WS_CAPTION`, which is two style bits: a border alone or a dialog frame alone is no title bar.
+const CAPTION: u32 = 0x00C0_0000;
+
+/// Whether a top-level window is one of its own to the person, though it belongs to the window
+/// `meant` (`owners`: its owner, that one's owner, and so on): a dialog or a tool window has a
+/// title bar. The list of a combo box, a menu and a tooltip are windows as well, but parts of what
+/// they belong to, and have none. A title says nothing: some popups carry one nobody sees.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn stands_alone(owners: &[u32], meant: u32, style: u32) -> bool {
+    owners.contains(&meant) && style & CAPTION == CAPTION
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +228,26 @@ mod tests {
         let r = f(10.0, 10.0, 5.0, 5.0);
         assert!(r.contains(10.0, 14.9));
         assert!(!r.contains(15.0, 12.0));
+    }
+
+    #[test]
+    fn only_an_owned_window_with_a_title_bar_stands_alone() {
+        // Styles as read from the windows of a program.
+        const DIALOG: u32 = 0x16CB_0000;
+        const COMBO_LIST: u32 = 0x5480_8041;
+        const MENU: u32 = 0x9600_0000;
+        const DIALOG_FRAME: u32 = 0x9040_0000;
+        let (main, dialog) = (1, 2);
+        assert!(stands_alone(&[main], main, DIALOG));
+        // A dialog that a dialog opened.
+        assert!(stands_alone(&[dialog, main], main, DIALOG));
+        // The list of a combo box has no owner there; elsewhere it may have one.
+        assert!(!stands_alone(&[], main, COMBO_LIST));
+        for style in [COMBO_LIST, MENU, DIALOG_FRAME] {
+            assert!(!stands_alone(&[main], main, style));
+        }
+        // The window meant itself, or another main window of the app; the dialog, when it is meant.
+        assert!(!stands_alone(&[], main, DIALOG));
+        assert!(!stands_alone(&[main], dialog, DIALOG));
     }
 }
