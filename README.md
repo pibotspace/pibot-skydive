@@ -33,7 +33,11 @@ depends on Pi Bot.
 
 Real-app checks (`scripts/app-matrix.mjs`): Safari, Chromium and TextEdit on macOS; Edge and
 Notepad on Windows 11 (24/24); Firefox and GNOME Text Editor on Ubuntu (25/25), each with another
-window covering the target. Wayland is not supported.
+window covering the target. The same script ran against the `skydive` program on macOS, with Safari
+in the background and TextEdit in front. Wayland is not supported.
+
+Known limit on macOS: when Finder is in front without a window, borrowing the foreground cannot give
+the front back to it. The report says so (`borrow.restored` is false).
 
 ## Use it in your project
 

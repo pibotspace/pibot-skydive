@@ -18,7 +18,9 @@
 | 后台操作与借用前台 | ✓ | ✓ UI Automation | ✓ AT-SPI |
 | 实时采流 | ✓ ScreenCaptureKit | ✓ 按窗口 | ✓ 按窗口 |
 
-真实应用测试（`scripts/app-matrix.mjs`）：macOS 上的 Safari、Chromium 和文本编辑；Windows 11 上的 Edge 和记事本（24/24）；Ubuntu 上的 Firefox 和 GNOME 文本编辑器（25/25），每项都有别的窗口挡在目标前面。不支持 Wayland。
+真实应用测试（`scripts/app-matrix.mjs`）：macOS 上的 Safari、Chromium 和文本编辑；Windows 11 上的 Edge 和记事本（24/24）；Ubuntu 上的 Firefox 和 GNOME 文本编辑器（25/25），每项都有别的窗口挡在目标前面。同一脚本也在 macOS 上用 `skydive` 程序跑过：Safari 在后台，文本编辑在前台。不支持 Wayland。
+
+macOS 上的已知限制：前台是没有打开窗口的访达时，借用前台之后无法把前台还给它，报告会如实说明（`borrow.restored` 为 false）。
 
 ## 在你的项目里使用
 

@@ -770,7 +770,11 @@ async function background(target) {
     check(`bg-${target}`, "page tree read while the window is visible", seen, `${Date.now() - t0} ms`);
     before = await putCoverInFront();
   } else if (target === "safari") {
-    const safari = Number(sh("pgrep", ["-x", "Safari"]).split("\n")[0] || 0);
+    // pgrep fails when Safari is not running; openSafari starts it then.
+    let safari = 0;
+    try {
+      safari = Number(sh("pgrep", ["-x", "Safari"]).split("\n")[0]);
+    } catch {}
     // With Safari in front its new window would be in front too: nothing would be in the background.
     if (safari && safari === before) return check(`bg-${target}`, "ran", false, "Safari is the app in front: put another app in front first");
     // A new window; "make new document" does not activate Safari.
