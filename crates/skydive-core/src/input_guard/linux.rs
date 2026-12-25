@@ -1268,6 +1268,10 @@ struct Atoms {
     active_window: Atom,
     wm_state: Atom,
     state_hidden: Atom,
+    window_type: Atom,
+    dialog: Atom,
+    /// Window types that are part of the window they belong to: menus, lists and tooltips.
+    parts: [Atom; 5],
 }
 
 fn intern(conn: &RustConnection, name: &str) -> std::result::Result<Atom, String> {
@@ -1289,6 +1293,15 @@ impl ProbeConn {
             active_window: intern(&conn, "_NET_ACTIVE_WINDOW")?,
             wm_state: intern(&conn, "_NET_WM_STATE")?,
             state_hidden: intern(&conn, "_NET_WM_STATE_HIDDEN")?,
+            window_type: intern(&conn, "_NET_WM_WINDOW_TYPE")?,
+            dialog: intern(&conn, "_NET_WM_WINDOW_TYPE_DIALOG")?,
+            parts: [
+                intern(&conn, "_NET_WM_WINDOW_TYPE_MENU")?,
+                intern(&conn, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
+                intern(&conn, "_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+                intern(&conn, "_NET_WM_WINDOW_TYPE_COMBO")?,
+                intern(&conn, "_NET_WM_WINDOW_TYPE_TOOLTIP")?,
+            ],
         };
         Ok(Self { conn, root, atoms })
     }
@@ -1370,6 +1383,62 @@ impl ProbeConn {
         list
     }
 
+    /// The child of the root window that takes a click at (`x`, `y`): a window, or the frame the
+    /// window manager put around one. The server leaves out what lets the pointer through.
+    fn hit(&self, x: i16, y: i16) -> Option<Window> {
+        let reply = self
+            .conn
+            .translate_coordinates(self.root, self.root, x, y)
+            .ok()?
+            .reply()
+            .ok()?;
+        (reply.child != 0).then_some(reply.child)
+    }
+
+    /// The child of the root window that `window` is in: itself, or its frame.
+    fn outermost(&self, window: Window) -> Option<Window> {
+        let mut at = window;
+        for _ in 0..16 {
+            let parent = self.conn.query_tree(at).ok()?.reply().ok()?.parent;
+            if parent == self.root {
+                return Some(at);
+            }
+            if parent == 0 {
+                return None;
+            }
+            at = parent;
+        }
+        None
+    }
+
+    /// The window `window` belongs to, that one's, and so on. A chain is short; the limit is for
+    /// one that goes in a circle.
+    fn owners_of(&self, window: Window) -> Vec<Window> {
+        let next = |w: &Window| {
+            self.cardinals(*w, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW)
+                .first()
+                .copied()
+                .filter(|owner| *owner != 0 && *owner != self.root)
+        };
+        std::iter::successors(next(&window), next)
+            .take(16)
+            .collect()
+    }
+
+    /// Whether both windows come from one app: one connection to the server, or one process.
+    fn same_app(&self, a: Window, b: Window) -> bool {
+        let ids = self.conn.setup().resource_id_mask;
+        a & !ids == b & !ids || self.pid(a).is_some_and(|pid| self.pid(b) == Some(pid))
+    }
+
+    fn unmanaged(&self, window: Window) -> bool {
+        self.conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.override_redirect)
+    }
+
     fn active(&self) -> Option<Window> {
         let active = self
             .cardinals(self.root, self.atoms.active_window, AtomEnum::WINDOW)
@@ -1392,9 +1461,23 @@ impl ProbeConn {
     }
 }
 
+/// Whether a window of the types `kinds`, belonging to `owners`, stands on its own over the window
+/// `meant`: a dialog, or something that belongs to it and is no menu, list or tooltip.
+fn stands_over(
+    kinds: &[Atom],
+    owners: &[Window],
+    meant: Window,
+    dialog: Atom,
+    parts: &[Atom],
+) -> bool {
+    !kinds.iter().any(|k| parts.contains(k)) && (kinds.contains(&dialog) || owners.contains(&meant))
+}
+
 /// Hit-testing and focus checks for [`GuardedInjector`](super::GuardedInjector).
 pub struct LinuxSafetyProbe {
     overlay_pids: HashSet<i32>,
+    /// See [`Self::for_window`].
+    meant: Option<Window>,
     conn: OnceLock<std::result::Result<ProbeConn, String>>,
     /// Reconnected after any error.
     atspi: Mutex<Option<Atspi>>,
@@ -1412,9 +1495,32 @@ impl LinuxSafetyProbe {
     pub fn new(overlay_pids: impl IntoIterator<Item = i32>) -> Self {
         Self {
             overlay_pids: overlay_pids.into_iter().collect(),
+            meant: None,
             conn: OnceLock::new(),
             atspi: Mutex::new(None),
         }
+    }
+
+    /// Pointer input is meant for `window`, a top-level window: a point where a dialog of its app
+    /// lies is refused. Its menus and lists are parts of it and stay allowed.
+    pub fn for_window(mut self, window: u32) -> Self {
+        self.meant = Some(window);
+        self
+    }
+
+    /// The window of the window manager's list that takes a click at `at`, when `hit` is it or its
+    /// frame. What only lies there because one of our overlays takes the pointer is looked up by
+    /// its place.
+    fn managed_at(&self, x: &ProbeConn, hit: Window, at: Point) -> Option<Window> {
+        let ours = |w: Window| x.pid(w).is_some_and(|p| self.overlay_pids.contains(&p));
+        let stack = x.stack();
+        if ours(hit) {
+            let (px, py) = root_xy(at);
+            return stack
+                .into_iter()
+                .find(|w| x.viewable(*w) && !x.hidden(*w) && x.contains(*w, px, py) && !ours(*w));
+        }
+        stack.into_iter().find(|w| x.outermost(*w) == Some(hit))
     }
 
     fn x(&self) -> Option<&ProbeConn> {
@@ -1455,6 +1561,44 @@ impl SafetyProbe for LinuxSafetyProbe {
         None
     }
 
+    fn other_window_at(&self, at: Point) -> Option<String> {
+        let meant = self.meant?;
+        let unknown = || Some("the window at that point cannot be told".to_string());
+        let Some(x) = self.x() else {
+            return unknown();
+        };
+        let (px, py) = root_xy(at);
+        let (Some(hit), Some(own)) = (x.hit(px, py), x.outermost(meant)) else {
+            return unknown();
+        };
+        if hit == own {
+            return None;
+        }
+        let Some(top) = self.managed_at(x, hit, at) else {
+            // The window manager leaves menus and lists alone, so they are not in its list.
+            if x.unmanaged(hit) && x.same_app(hit, meant) {
+                return None;
+            }
+            return unknown();
+        };
+        if top == meant {
+            return None;
+        }
+        // Its title bar can lie there while the place below is the granted app's.
+        if !x.same_app(top, meant) {
+            return Some("a window of another app lies over that point".to_string());
+        }
+        let kinds = x.cardinals(top, x.atoms.window_type, AtomEnum::ATOM);
+        stands_over(
+            &kinds,
+            &x.owners_of(top),
+            meant,
+            x.atoms.dialog,
+            &x.atoms.parts,
+        )
+        .then(|| format!("a dialog lies over window {meant} at that point"))
+    }
+
     fn frontmost_pid(&self) -> Option<i32> {
         let x = self.x()?;
         x.pid(x.active()?)
@@ -1492,6 +1636,26 @@ impl SafetyProbe for LinuxSafetyProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_stands_over_its_window_and_a_menu_does_not() {
+        const DIALOG: Atom = 1;
+        const MENU: Atom = 2;
+        const NORMAL: Atom = 3;
+        let over =
+            |kinds: &[Atom], owners: &[Window]| stands_over(kinds, owners, 7, DIALOG, &[MENU]);
+        assert!(over(&[DIALOG, NORMAL], &[7]));
+        assert!(over(&[DIALOG], &[]), "a dialog that names no owner");
+        assert!(over(&[DIALOG], &[9]), "a dialog of another window");
+        assert!(
+            over(&[NORMAL], &[8, 7]),
+            "it belongs to a dialog of the window"
+        );
+        assert!(over(&[], &[7]));
+        assert!(!over(&[MENU, NORMAL], &[7]));
+        assert!(!over(&[NORMAL], &[]), "another window of the app");
+        assert!(!over(&[], &[]));
+    }
 
     #[test]
     fn keysyms_for_named_keys_and_characters() {

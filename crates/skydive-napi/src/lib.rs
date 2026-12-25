@@ -526,7 +526,7 @@ impl Task for RunBatchTask {
         #[cfg(skydive_guard)]
         let run = || {
             let probe = plat::Probe::new(self.overlay_pids.iter().copied());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let probe = match self.borrow {
                 Some((_, window)) => probe.for_window(window),
                 None => probe,
