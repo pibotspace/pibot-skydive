@@ -69,6 +69,9 @@ const COORD_WINDOW: u32 = 1;
 /// `ATSPI_SCROLL_ANYWHERE`: the least scrolling that shows the element.
 const SCROLL_ANYWHERE: u32 = 6;
 
+/// Roles that are there to be pressed: check box, check menu item, combo box, menu item, page tab,
+/// push button, radio button, radio menu item, toggle button, link and push button menu.
+const CONTROL_ROLES: [u32; 11] = [7, 8, 11, 35, 37, 43, 44, 45, 62, 88, 129];
 const ROLE_DIALOG: u32 = 16;
 const ROLE_FRAME: u32 = 23;
 const ROLE_SLIDER: u32 = 51;
@@ -102,6 +105,11 @@ const ANCESTORS: usize = 6;
 /// How often, and how far apart, a press asks again for actions an element listed none of.
 const ACTIONS_RETRIES: usize = 3;
 const ACTIONS_SETTLE: Duration = Duration::from_millis(100);
+/// How often, and how far apart, a hit test that names only the window is asked again.
+const HIT_RETRIES: usize = 4;
+const HIT_SETTLE: Duration = Duration::from_millis(50);
+/// How far up from an element the pages around it are looked for.
+const PAGE_DEPTH: usize = 64;
 /// How long an effect may take to show.
 const VERIFY_WITHIN: Duration = Duration::from_millis(500);
 /// How long the first key sent to a window may take to show up in its field. Longer than the other
@@ -403,8 +411,62 @@ impl Tree {
     /// The deepest element under `frame` at `at` (window coordinates): the toolkit's own hit
     /// test level by level, or with none, a walk of the extents.
     fn element_at(&self, frame: &Element, at: (f64, f64)) -> Option<Element> {
-        self.told_at(frame, at)
-            .or_else(|| self.walked_at(frame, at))
+        let mut answers = false;
+        for attempt in 0..=HIT_RETRIES {
+            if attempt > 0 {
+                thread::sleep(HIT_SETTLE);
+            }
+            match self.told_at(frame, at) {
+                Some(e) if self.on_shown_page(&e) => return Some(e),
+                Some(_) => answers = true,
+                None if self.has_hit_test(frame, at) => answers = true,
+                None => break,
+            }
+        }
+        // A toolkit with a hit test names the shown page. A page only the walk finds there may be
+        // hidden, whatever it says of itself.
+        self.walked_at(frame, at).filter(|e| {
+            if answers {
+                self.outside_pages(e)
+            } else {
+                self.on_shown_page(e)
+            }
+        })
+    }
+
+    /// Whether every page around `e` is shown. Asked last, since a page may say so late: on the
+    /// first ask after a page opened, the walk came out in Firefox's hidden "New Tab" page, which
+    /// lies at the same place, and the press went there (measured).
+    fn on_shown_page(&self, e: &Element) -> bool {
+        self.around(e).is_some_and(|line| {
+            pages_shown(line.iter().map(|x| {
+                (self.bus.role(x).ok(), || {
+                    self.bus
+                        .state(x)
+                        .is_ok_and(|s| has_state(&s, STATE_SHOWING))
+                })
+            }))
+        })
+    }
+
+    /// Whether the toolkit answers what is at a point, be it with the window itself. On a fresh
+    /// page Firefox's first answer is the window, and the next one the button there (measured).
+    fn has_hit_test(&self, frame: &Element, at: (f64, f64)) -> bool {
+        let point = (at.0.round() as i32, at.1.round() as i32, COORD_WINDOW);
+        self.bus
+            .call::<_, Element>(frame, COMPONENT, "GetAccessibleAtPoint", &point)
+            .is_ok()
+    }
+
+    /// Whether `e` lies in no page at all, shown or not.
+    fn outside_pages(&self, e: &Element) -> bool {
+        self.around(e)
+            .is_some_and(|line| pages_shown(line.iter().map(|x| (self.bus.role(x).ok(), || false))))
+    }
+
+    /// `e` and everything around it up to the top. None when that cannot be told.
+    fn around(&self, e: &Element) -> Option<Vec<Element>> {
+        to_the_top(e.clone(), |x| self.bus.parent(x))
     }
 
     /// What the toolkit's own hit test finds at `at`.
@@ -565,7 +627,18 @@ impl Tree {
     /// What a click on `e` acts on: the text field it lies in, else the nearest control.
     fn pressed(&self, e: &Element) -> Option<Element> {
         self.field_at(e)
-            .or_else(|| self.with_action(e, &CLICK_ACTIONS).map(|(c, _)| c))
+            .or_else(|| self.press_on(e).map(|(c, _)| c))
+    }
+
+    /// The nearest control of `e` a press acts on, and the action's index. None as well while a
+    /// button or the like lists none of the click actions: Firefox lists none on the first ask of
+    /// a fresh page, and what lies around the button is not what a click on it means.
+    fn press_on(&self, e: &Element) -> Option<(Element, i32)> {
+        nearest_to_press(
+            self.controls(e),
+            |c| self.action(c, &CLICK_ACTIONS),
+            |c| self.role(c),
+        )
     }
 
     fn field_at(&self, e: &Element) -> Option<Element> {
@@ -856,6 +929,56 @@ pub fn background_windows(pid: i32) -> Vec<WindowInfo> {
         .collect()
 }
 
+/// `e` and its parents up to one that has none. None when a parent is not told, or the top is too
+/// far up.
+fn to_the_top<E, F>(
+    e: E,
+    parent: impl Fn(&E) -> std::result::Result<Option<E>, F>,
+) -> Option<Vec<E>> {
+    let mut line = vec![e];
+    while line.len() <= PAGE_DEPTH {
+        match parent(line.last().expect("not empty")) {
+            Ok(Some(p)) => line.push(p),
+            Ok(None) => return Some(line),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether no page in `line` is hidden: each element's role, and whether it says that it is
+/// showing. One without a role may be a page.
+fn pages_shown<S: FnOnce() -> bool>(line: impl IntoIterator<Item = (Option<u32>, S)>) -> bool {
+    line.into_iter().all(|(role, showing)| {
+        let page = role.is_none_or(|r| {
+            matches!(
+                r,
+                ROLE_DOCUMENT_FRAME | ROLE_DOCUMENT_WEB | ROLE_INTERNAL_FRAME
+            )
+        });
+        !page || showing()
+    })
+}
+
+/// The first of `controls`, nearest first, that lists a click action. The search ends without one
+/// at a control made to be pressed that lists none of them, and at one whose role is not told.
+fn nearest_to_press<E>(
+    controls: Vec<E>,
+    action: impl Fn(&E) -> Option<i32>,
+    role: impl Fn(&E) -> u32,
+) -> Option<(E, i32)> {
+    for c in controls {
+        if let Some(i) = action(&c) {
+            return Some((c, i));
+        }
+        let role = role(&c);
+        if role == 0 || CONTROL_ROLES.contains(&role) {
+            return None;
+        }
+    }
+    None
+}
+
 /// The extents of the first document under `frame`, breadth first.
 fn is_document(role: u32) -> bool {
     matches!(
@@ -1131,7 +1254,7 @@ impl BackgroundInjector {
             return Ok(());
         }
         for attempt in 0..=ACTIONS_RETRIES {
-            if let Some((c, i)) = t.with_action(&e, &CLICK_ACTIONS) {
+            if let Some((c, i)) = t.press_on(&e) {
                 self.certain(&c, at, &space, Tree::pressed)?;
                 if self.tripped() {
                     return Ok(());
@@ -1958,8 +2081,8 @@ impl ClickWatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        added_at, from_gtk4, joins, selection_after, strayed, units_of, without_edges,
-        without_fillers, Rect, Selection, Units,
+        added_at, from_gtk4, joins, nearest_to_press, pages_shown, selection_after, strayed,
+        to_the_top, units_of, without_edges, without_fillers, Rect, Selection, Units,
     };
 
     #[test]
@@ -1972,6 +2095,72 @@ mod tests {
         // Another part than the one chosen must not be replaced.
         assert_eq!(selection_after(Some((2, 3)), all), Selection::Changed);
         assert_eq!(selection_after(all, None), Selection::Stays);
+    }
+
+    #[test]
+    fn nothing_on_a_hidden_page_is_taken() {
+        const SECTION: u32 = 85;
+        let shown = |line: &[(Option<u32>, bool)]| {
+            pages_shown(line.iter().map(|&(role, showing)| (role, move || showing)))
+        };
+        let page = |showing| (Some(super::ROLE_DOCUMENT_WEB), showing);
+        let frame = |showing| (Some(super::ROLE_INTERNAL_FRAME), showing);
+        let window = (Some(super::ROLE_FRAME), true);
+        assert!(shown(&[
+            (Some(SECTION), true),
+            page(true),
+            frame(true),
+            window
+        ]));
+        assert!(!shown(&[(Some(SECTION), true), page(false), window]));
+        assert!(!shown(&[
+            (Some(SECTION), true),
+            page(true),
+            frame(false),
+            window
+        ]));
+        // What is no page may leave that out.
+        assert!(shown(&[(Some(SECTION), false), window]));
+        // Found by the walk alone: in no page, or in one that only says it is shown.
+        let outside = |line: &[(Option<u32>, bool)]| {
+            pages_shown(line.iter().map(|&(role, _)| (role, || false)))
+        };
+        assert!(outside(&[(Some(SECTION), true), window]));
+        assert!(!outside(&[(Some(SECTION), true), page(true), window]));
+        // No answer.
+        assert!(!shown(&[(Some(SECTION), true), (None, false), window]));
+    }
+
+    #[test]
+    fn a_way_to_the_top_with_a_gap_is_none() {
+        let up = |x: &usize| Ok::<_, ()>(x.checked_sub(1));
+        assert_eq!(to_the_top(2, up), Some(vec![2, 1, 0]));
+        assert_eq!(
+            to_the_top(2, |x| if *x == 1 { Err(()) } else { up(x) }),
+            None
+        );
+        assert!(to_the_top(super::PAGE_DEPTH - 1, up).is_some());
+        assert_eq!(to_the_top(super::PAGE_DEPTH + 1, up), None);
+    }
+
+    #[test]
+    fn a_button_that_lists_no_action_yet_is_not_climbed_past() {
+        const LABEL: u32 = 29;
+        const BUTTON: u32 = 43;
+        const BOX: u32 = 39;
+        let press = |line: &[(u32, Option<i32>)]| {
+            nearest_to_press(line.to_vec(), |c| c.1, |c| c.0).map(|((role, _), i)| (role, i))
+        };
+        let label = (LABEL, None);
+        assert_eq!(press(&[label, (BUTTON, None), (BOX, Some(0))]), None);
+        assert_eq!(
+            press(&[label, (BUTTON, Some(1)), (BOX, Some(0))]),
+            Some((BUTTON, 1))
+        );
+        assert_eq!(press(&[label, (0, None), (BOX, Some(0))]), None);
+        // Nothing to press by itself lies in between.
+        assert_eq!(press(&[label, (BOX, Some(0))]), Some((BOX, 0)));
+        assert_eq!(press(&[label, (BOX, None)]), None);
     }
 
     #[test]
