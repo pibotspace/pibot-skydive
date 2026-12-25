@@ -29,6 +29,10 @@ pub enum Error {
     #[error("policy denied: {0}")]
     PolicyDenied(String),
 
+    /// The engine cannot take this request in its present state.
+    #[error("{0}")]
+    NotReady(&'static str),
+
     /// A message from the host could not be parsed or failed validation.
     #[error("protocol error: {0}")]
     Protocol(String),

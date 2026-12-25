@@ -36,6 +36,17 @@ pub enum LevelError {
 }
 
 impl LevelError {
+    /// A fixed name for each kind, for hosts that get the fault as text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "levels_unsupported",
+            Self::NoDevice(_) => "levels_no_device",
+            Self::Invalid(_) => "levels_invalid",
+            Self::Failed(_) => "levels_failed",
+            Self::Unconfirmed(_) => "levels_unconfirmed",
+        }
+    }
+
     /// The same fault, once something may already have been changed.
     fn after_change(self) -> Self {
         match self {
@@ -52,6 +63,16 @@ pub type LevelResult<T> = std::result::Result<T, LevelError>;
 pub struct Change<T> {
     pub before: T,
     pub after: T,
+}
+
+/// A percentage as hosts send it, any number. Checked before it is converted, so that a fraction
+/// is refused and not cut off.
+pub fn percent(value: f64) -> LevelResult<u16> {
+    if (0.0..=100.0).contains(&value) && value.fract() == 0.0 {
+        Ok(value as u16)
+    } else {
+        Err(LevelError::Invalid("expected a whole number from 0 to 100"))
+    }
 }
 
 fn check_percent(value: u16) -> LevelResult<()> {
@@ -93,6 +114,16 @@ mod tests {
     use std::cell::Cell;
 
     const STEP: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn a_percentage_is_checked_before_it_is_converted() {
+        for value in [-1.0, 0.5, 100.1, 101.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(percent(value).unwrap_err().code(), "levels_invalid");
+        }
+        for value in [0, 42, 100] {
+            assert_eq!(percent(f64::from(value)), Ok(value));
+        }
+    }
 
     #[test]
     fn a_reading_that_never_arrives_is_returned_as_it_is() {

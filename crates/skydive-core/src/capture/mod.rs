@@ -8,6 +8,8 @@ mod latest;
 pub use latest::{LatestFrame, Snapshot};
 mod encode;
 pub use encode::{encode_jpeg, prepare, EncodedImage, ImageRequest, Pixels};
+mod shot;
+pub use shot::{tuning, CaptureFault, Placement, Shot, ShotOptions, ShotRequest, SnapshotWait};
 
 #[cfg(target_os = "macos")]
 mod macos;
