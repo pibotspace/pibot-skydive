@@ -459,6 +459,10 @@ impl Batch {
 
     #[cfg(windows)]
     fn injector(&self) -> Inject {
+        if let Target::Borrowed { window, .. } = self.target {
+            // The foreground goes back right after the batch.
+            return Inject::new(self.fuse.clone()).borrowing(window);
+        }
         let Target::Typing { window, pace } = self.target else {
             return Inject::new(self.fuse.clone());
         };

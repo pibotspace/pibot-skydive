@@ -136,6 +136,19 @@ not using, without changing the front app or moving the pointer.
   then gives the front app and the pointer back, unless the person took over during the step.
   If they take over, the engine stops asking for the foreground immediately. Borrowing is not
   supported under Wayland.
+- On Windows a borrowed step presses only while the borrowed window is really in front, the pointer
+  is over it (or over a menu of it) and nobody holds a mouse button; otherwise it fails and nothing
+  was sent. After a press the app gets up to 1 s to work through its input, since a click still in
+  the queue when the foreground goes back can be lost. If the app loses the front meanwhile or does
+  not answer in time, the step fails as `not confirmed`, with the click counted as run: the host
+  looks before it clicks again, since the first may have arrived. A step that is reported as done
+  was sent to a window that stayed in front and worked through its input; it says nothing about
+  what the app did with it. If another window comes under the pointer after the first press of a
+  double click, the second is not sent.
+- Before the engine asks Windows for the foreground it moves the pointer to where it already is.
+  Windows gives the front only to the program that sent the last input, and a window that was
+  refused once can lose its first click after a cold start. No move is made while a mouse button is
+  held; the step then fails and nothing was sent.
 - On macOS a sheet (a save panel, say) has a window id the app does not list. A borrowed step may
   name it when one of the app's listed windows leads to it; that window comes forward, and only its
   own sheets may lie over it. Keys always reach the topmost sheet: `borrow.sheet` names it when the

@@ -54,14 +54,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    GW_OWNER, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, GUITHREADINFO, GW_OWNER, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, WM_NULL,
 };
 
 use super::{
-    absolute, cloaked, frame, keys_sent, mouse, per_monitor_dpi, wait_hooks_caught_up,
-    wait_input_idle, window_pid,
+    absolute, belongs_to, button_held, cloaked, frame, keys_sent, mouse, per_monitor_dpi,
+    wait_hooks_caught_up, wait_input_idle, window_pid,
 };
 use crate::input_guard::background_logic::{
     edit_range, scroll_mark, slider_value, splice, Rect, LINE,
@@ -1265,6 +1265,12 @@ pub struct BorrowReport {
 /// How long the window may take to come forward, and how often that is looked at.
 const SWITCH_WITHIN: Duration = Duration::from_millis(1500);
 const TRY_WITHIN: Duration = Duration::from_millis(150);
+/// The longest a window may take to finish coming forward; one that is in front takes none of it.
+const READY_WITHIN: Duration = Duration::from_millis(500);
+/// Time for the system to handle the move of `become_last_input`.
+const INPUT_HANDLED: Duration = Duration::from_millis(20);
+/// Wait after a window came forward with the input attached; see `came_forward`.
+const ATTACHED_SETTLE: Duration = Duration::from_millis(1000);
 const SWITCH_POLL: Duration = Duration::from_millis(10);
 /// Pause once the target is in front, for its focus to settle before input.
 const SETTLE: Duration = Duration::from_millis(60);
@@ -1302,46 +1308,91 @@ fn in_front(hwnd: HWND) -> bool {
 }
 
 /// Brings `hwnd` to the foreground. Windows refuses SetForegroundWindow from a process that
-/// did not get the last input, so after a plain attempt the call is made with this thread's
-/// input attached to the foreground thread, and last after one tagged pointer nudge (input of
-/// our own, which the guard ignores). Returns which one worked, or `None`; stops when `stop`.
+/// did not send the last input, so `become_last_input` goes before this. Only when the plain call
+/// fails, it is made with this thread's input attached to the foreground thread: a window that came
+/// forward that way is in front by name at once, but lost the front again and with it the first
+/// click sent within the next 0.1 to 0.3 s (measured). Returns which one worked, or `None`; stops
+/// when `stop`.
 fn bring_forward(hwnd: HWND, stop: &dyn Fn() -> bool) -> Option<&'static str> {
     if in_front(hwnd) {
         return Some("already");
     }
+    if stop() {
+        return None;
+    }
     let _ = unsafe { SetForegroundWindow(hwnd) };
     if wait_within(TRY_WITHIN, || in_front(hwnd) || stop()) {
         return in_front(hwnd).then_some("plain");
+    }
+    if stop() {
+        return None;
     }
     // AttachThreadInput needs a message queue on this thread; PeekMessage makes one.
     let mut msg = MSG::default();
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
     let me = unsafe { GetCurrentThreadId() };
     let fg = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
-    if fg != 0 && fg != me {
+    if fg != 0 && fg != me && !stop() {
         let attached = unsafe { AttachThreadInput(me, fg, true) }.as_bool();
-        let _ = unsafe { SetForegroundWindow(hwnd) };
-        let _ = unsafe { BringWindowToTop(hwnd) };
+        if !stop() {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        if !stop() {
+            let _ = unsafe { BringWindowToTop(hwnd) };
+        }
         if attached {
             let _ = unsafe { AttachThreadInput(me, fg, false) };
         }
-        if wait_within(TRY_WITHIN, || in_front(hwnd) || stop()) {
+        if wait_within(SWITCH_WITHIN, || in_front(hwnd) || stop()) {
             return in_front(hwnd).then_some("attached");
         }
     }
+    None
+}
+
+/// Whether the window's thread takes a message within `READY_WITHIN`.
+fn answers(hwnd: HWND) -> bool {
+    let within = READY_WITHIN.as_millis() as u32;
+    let flags = SMTO_ABORTIFHUNG;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), flags, within, None) }.0 != 0
+}
+
+/// Moves the pointer to where it already is. Windows lets only the program that sent the last
+/// input change the front. Asked before that it refuses, and a window that was refused once loses
+/// the first click after a cold start even when a second request brings it forward (measured);
+/// with the move first the click arrived.
+fn become_last_input() {
     let mut at = POINT::default();
-    if unsafe { GetCursorPos(&mut at) }.is_ok() {
-        // A move to where the pointer already is: no visible change, but it is our input.
+    if !button_held() && unsafe { GetCursorPos(&mut at) }.is_ok() {
         warp(Point {
             x: f64::from(at.x),
             y: f64::from(at.y),
         });
+        thread::sleep(INPUT_HANDLED);
     }
-    let _ = unsafe { SetForegroundWindow(hwnd) };
-    if wait_within(SWITCH_WITHIN, || in_front(hwnd) || stop()) {
-        return in_front(hwnd).then_some("after input");
+}
+
+/// Whether the thread of `hwnd` has finished coming forward: it holds the activation itself, where
+/// Windows tells (not for a console), and it answers. In front by name comes before that.
+fn came_forward(hwnd: HWND, how: &str, stop: &dyn Fn() -> bool) -> bool {
+    if how == "attached" {
+        // Nothing tells when such a window can take input; after a second it could (measured).
+        let started = Instant::now();
+        while !stop() && in_front(hwnd) && started.elapsed() < ATTACHED_SETTLE {
+            thread::sleep(SWITCH_POLL);
+        }
     }
-    None
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let ready = || {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        in_front(hwnd)
+            && (unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err()
+                || belongs_to(info.hwndActive, hwnd))
+    };
+    wait_within(READY_WITHIN, || stop() || ready()) && ready() && answers(hwnd) && ready()
 }
 
 /// Moves the pointer to `p` with one tagged absolute move (the guard sees it as ours).
@@ -1379,6 +1430,15 @@ pub fn borrow_foreground<R>(
             "window {window} is minimized"
         )));
     }
+    if button_held() {
+        return Err(Error::InjectionFailed(
+            "a mouse button is held; nothing was sent".to_string(),
+        ));
+    }
+    // While windows change places there may be none in front for a moment.
+    wait_within(TRY_WITHIN, || {
+        !unsafe { GetForegroundWindow() }.is_invalid()
+    });
     let front_window = unsafe { GetForegroundWindow() };
     let front = (!front_window.is_invalid())
         .then(|| window_pid(front_window))
@@ -1387,13 +1447,33 @@ pub fn borrow_foreground<R>(
     let have_home = unsafe { GetCursorPos(&mut home) }.is_ok();
     let other_space = cloaked(target);
     let taken = || matches!(fuse.state(), FuseState::Tripped(_));
-    let how = bring_forward(target, &taken);
-    if how.is_none() && !taken() {
+    let took_over = || {
+        matches!(
+            fuse.state(),
+            FuseState::Tripped(crate::input_guard::TripReason::UserInput)
+        )
+    };
+    if !in_front(target) && !taken() {
+        become_last_input();
+    }
+    let mut how = bring_forward(target, &taken);
+    let mut ready = how == Some("already") || how.is_some_and(|h| came_forward(target, h, &taken));
+    if !ready && !taken() {
+        // Once more: nothing has been pressed yet.
+        become_last_input();
+        how = bring_forward(target, &taken);
+        ready = how.is_some_and(|h| came_forward(target, h, &taken));
+    }
+    if !ready && !taken() {
+        // Nothing was sent; the window that was in front goes back there.
+        if !front_window.is_invalid() && front_window != target {
+            let _ = bring_forward(front_window, &took_over);
+        }
         return Err(Error::InjectionFailed(format!(
             "window {window} of pid {pid} did not come forward"
         )));
     }
-    if !taken() {
+    if !taken() && how != Some("already") {
         thread::sleep(SETTLE);
     }
     // The window is in front now: a Chromium page that was covered so far can build its tree,
@@ -1413,11 +1493,7 @@ pub fn borrow_foreground<R>(
     let step_ms = ms(stepped.elapsed());
 
     let restoring = Instant::now();
-    let took_over = matches!(
-        fuse.state(),
-        FuseState::Tripped(crate::input_guard::TripReason::UserInput)
-    );
-    if !took_over {
+    if !took_over() {
         // SendInput returns once the events are queued, not delivered: what has not cleared
         // the hooks yet goes to the window in front when it does. Giving the foreground back
         // at once sent the last characters of a borrowed `type` (7 of 13 on Notepad, measured)
@@ -1433,19 +1509,18 @@ pub fn borrow_foreground<R>(
         }
     }
     let mut restored = false;
-    if !took_over {
-        let back = if front_window.is_invalid() || front_window == target {
-            true
-        } else {
-            bring_forward(front_window, &|| false).is_some()
-        };
-        if have_home {
+    // Asked again: a person who came during the waits above keeps what they have in front.
+    if !took_over() {
+        // Without a window that was in front there is none to give it back to.
+        let back = front_window == target
+            || !front_window.is_invalid() && bring_forward(front_window, &took_over).is_some();
+        if have_home && !took_over() {
             warp(Point {
                 x: f64::from(home.x),
                 y: f64::from(home.y),
             });
         }
-        restored = back && have_home;
+        restored = back && have_home && !took_over();
     }
     Ok((
         out,

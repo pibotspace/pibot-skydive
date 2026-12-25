@@ -48,17 +48,18 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD,
+    INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LEFT, VK_LWIN,
+    VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    CallNextHookEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
     GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     WindowFromPoint, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER,
@@ -67,10 +68,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WS_EX_TRANSPARENT,
+    WM_XBUTTONUP, WS_CAPTION, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL, WM_NULL,
+    IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_NORMAL, WM_IME_CONTROL, WM_NULL,
 };
 
 use super::arbiter::{Arbiter, RawEvent, RawKind, Verdict};
@@ -92,6 +93,14 @@ pub use background::{
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 /// `WHEEL_DELTA`: one notch of a mouse wheel.
 const WHEEL_DELTA: i32 = 120;
+/// The longest a busy app may take to work through a click before the foreground goes back.
+const TAKEN_WITHIN: Duration = Duration::from_millis(1000);
+/// A window that is about to lose the front loses it within this time after a press (measured).
+const FRONT_WATCH: Duration = Duration::from_millis(40);
+/// The longest single wait for an answer, so that a person who comes is noticed soon.
+const ANSWER_STEP: Duration = Duration::from_millis(50);
+/// How long the pointer may take to be where it was sent.
+const POINTER_WITHIN: Duration = Duration::from_millis(100);
 /// A hook that has not seen our tagged events for this long is considered removed.
 pub const HOOK_STALL_LIMIT: Duration = Duration::from_millis(500);
 /// How often the watchdog compares sent and seen events.
@@ -867,6 +876,8 @@ pub struct WinInjector {
     ime: Option<(isize, ImeClosed)>,
     /// See [`Self::typing_into`].
     only: Option<isize>,
+    /// See [`Self::borrowing`].
+    borrowed: Option<isize>,
     /// The app was too slow to answer: the rest of the batch goes on without asking.
     unasked: bool,
     /// What the answers of the batch have taken so far, and what they may take.
@@ -885,6 +896,7 @@ impl WinInjector {
             pacing,
             ime: None,
             only: None,
+            borrowed: None,
             unasked: false,
             waited: Duration::ZERO,
             may_wait: ALL_ANSWERS_WITHIN,
@@ -901,23 +913,137 @@ impl WinInjector {
         self
     }
 
+    /// For a batch that has borrowed the foreground for `window`: presses only while that window
+    /// is in front and under the pointer, and gives the app time to work through each press before
+    /// the foreground goes back.
+    pub fn borrowing(mut self, window: u32) -> Self {
+        self.borrowed = Some(window as i32 as isize);
+        self
+    }
+
+    /// With a borrowed foreground: what would get a press now, when it may have one. The pointer
+    /// must have arrived at `at`, no button may be held, and the borrowed window, or a menu of its
+    /// app, must be in front and under the pointer: Windows may name no window in front, or
+    /// another one, although the borrow brought ours forward, and a press sent then was lost
+    /// (measured). A dialog or another window that has come over the point gets nothing.
+    fn aim(&self, at: Point) -> Result<Option<Aimed>> {
+        let Some(borrowed) = self.borrowed else {
+            return Ok(None);
+        };
+        let window = HWND(borrowed as *mut core::ffi::c_void);
+        let to = to_point(at);
+        // Where the pointer really is: that is where the press goes.
+        let pointer = || {
+            let mut now = POINT::default();
+            (unsafe { GetCursorPos(&mut now) }.is_ok()
+                && (now.x - to.x).abs() <= 2
+                && (now.y - to.y).abs() <= 2
+                && !button_held())
+            .then_some(now)
+        };
+        let arriving = Instant::now();
+        while pointer().is_none() && arriving.elapsed() < POINTER_WITHIN && !self.tripped() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ours = |h: HWND| {
+            h == window
+                || window_pid(h).is_some()
+                    && window_pid(h) == window_pid(window)
+                    && unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_CAPTION.0 != WS_CAPTION.0
+        };
+        // An app that holds the mouse gets the press wherever the pointer is.
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let free = unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok()
+            && (info.hwndCapture.is_invalid() || ours(root_of(info.hwndCapture)));
+        let front = unsafe { GetForegroundWindow() };
+        pointer()
+            .and_then(|now| Some((now, recipient(now)?)))
+            .filter(|&(_, top)| free && ours(top) && (front == top || belongs_to(front, window)))
+            .map(|(now, top)| {
+                let part = unsafe { WindowFromPoint(now) };
+                let part = if root_of(part) == top { part } else { top };
+                Some(Aimed { top, part })
+            })
+            .ok_or_else(|| {
+                Error::InjectionFailed(
+                    "the window did not stay in front under the pointer; nothing was pressed"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// With a borrowed foreground: waits until the thread that gets the input came back to its
+    /// message queue often enough to have worked through `events`, and fails as unconfirmed when
+    /// it does not, or when the app does not keep the front meanwhile: every lost click was lost
+    /// with it (measured). A sent message is answered just before the thread fetches its next
+    /// event. Success is no proof that the click did anything.
+    fn worked_off(&self, aimed: Aimed, events: u32) -> Result<()> {
+        let started = Instant::now();
+        let borrowed = self
+            .borrowed
+            .map_or(aimed.top, |w| HWND(w as *mut core::ffi::c_void));
+        let kept = || {
+            let front = unsafe { GetForegroundWindow() };
+            if front == aimed.top || belongs_to(front, borrowed) {
+                return Ok(());
+            }
+            Err(Error::Unconfirmed(
+                "sent, but the app lost the front at once, so it may not have got it",
+            ))
+        };
+        let mut asked = aimed.part;
+        let mut answers = 0;
+        let mut on_time = wait_hooks_caught_up(TAKEN_WITHIN);
+        while on_time && (answers <= events || started.elapsed() < FRONT_WATCH) {
+            if self.tripped() {
+                return Ok(());
+            }
+            kept()?;
+            if !unsafe { IsWindow(Some(asked)) }.as_bool() {
+                // A menu goes with its click; then the window that it belongs to is asked.
+                if asked == borrowed || aimed.top == borrowed {
+                    return Err(Error::Unconfirmed("sent, and what was clicked is gone"));
+                }
+                asked = borrowed;
+                answers = 0;
+            }
+            let rest = TAKEN_WITHIN.saturating_sub(started.elapsed());
+            on_time = !rest.is_zero();
+            let step = rest.min(ANSWER_STEP).as_millis().max(1) as u32;
+            let answered = unsafe {
+                SendMessageTimeoutW(
+                    asked,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    step,
+                    None,
+                )
+            };
+            // An app that starts to work has not taken what still waits: count from new.
+            answers = if answered.0 == 0 { 0 } else { answers + 1 };
+            if answers > events {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if !on_time {
+            return Err(Error::Unconfirmed(
+                "sent, but the app was too busy to take it in time",
+            ));
+        }
+        kept()
+    }
+
     /// Whether the window of [`Self::typing_into`] is still in front; asked before every character.
     fn window_in_front(&self) -> bool {
-        let Some(window) = self.only else {
-            return true;
-        };
-        let mut front = unsafe { GetForegroundWindow() };
-        // An owner chain is short; the limit is for one that changes under the walk.
-        for _ in 0..16 {
-            if front.is_invalid() {
-                return false;
-            }
-            if front.0 as isize == window {
-                return true;
-            }
-            front = unsafe { GetWindow(front, GW_OWNER) }.unwrap_or_default();
-        }
-        false
+        self.only.is_none_or(|window| {
+            let front = unsafe { GetForegroundWindow() };
+            belongs_to(front, HWND(window as *mut core::ffi::c_void))
+        })
     }
 
     /// An error when it is not; `sent` says whether a part of the text is out.
@@ -1010,29 +1136,77 @@ impl WinInjector {
         )])
     }
 
-    fn click(&self, at: Point, button: MouseButton, count: u8) -> Result<()> {
+    fn click(&mut self, at: Point, button: MouseButton, count: u8) -> Result<()> {
         self.check_point(at)?;
         self.move_to(at)?;
         let (down, up) = button_flags(button);
         let count = count.max(1);
+        let first = self.aim(at)?;
         for n in 1..=count {
+            // The first press may have opened a dialog under the pointer or closed the window.
+            let now = self.aim(at);
+            // Last look before the press: a person who has come since keeps the pointer.
             if self.tripped() {
                 return Ok(());
             }
-            self.send(&[mouse(0, 0, 0, down), mouse(0, 0, 0, up)])?;
+            if !matches!(now, Ok(now) if now.map(|a| a.top) == first.map(|a| a.top)) {
+                return Err(if n > 1 {
+                    Error::Unconfirmed(
+                        "another window came under the pointer after the first press; the others were not sent",
+                    )
+                } else {
+                    Error::InjectionFailed(
+                        "another window came under the pointer; nothing was pressed".to_string(),
+                    )
+                });
+            }
+            if let Err(e) = self.send(&[mouse(0, 0, 0, down), mouse(0, 0, 0, up)]) {
+                if first.is_none() {
+                    return Err(e);
+                }
+                let _ = self.send(&[mouse(0, 0, 0, up)]);
+                if let Some(window) = first {
+                    let _ = self.worked_off(window, 3);
+                }
+                return Err(Error::Unconfirmed("only a part of the click was sent"));
+            }
             if n < count {
                 thread::sleep(self.pacing.between_clicks);
             }
         }
-        Ok(())
+        match first {
+            // Once for the pointer's move, twice for each press.
+            Some(window) => self.worked_off(window, 1 + 2 * u32::from(count)),
+            None => Ok(()),
+        }
     }
 
-    fn drag(&self, from: Point, to: Point, button: MouseButton) -> Result<()> {
+    fn drag(&mut self, from: Point, to: Point, button: MouseButton) -> Result<()> {
         if self.tripped() {
             return Ok(());
         }
         self.check_point(from)?;
         self.move_to(from)?;
+        let aimed = self.aim(from)?;
+        if self.tripped() {
+            return Ok(());
+        }
+        let sent = self.drag_pressed(from, to, button);
+        let Some(window) = aimed else {
+            return sent;
+        };
+        if sent.is_err() {
+            let _ = self.send(&[mouse(0, 0, 0, button_flags(button).1)]);
+        }
+        let worked = self.worked_off(window, 3 + self.pacing.drag_steps);
+        if sent.is_err() {
+            return Err(Error::Unconfirmed("only a part of the drag was sent"));
+        }
+        worked
+    }
+
+    /// The part of a drag from press to release, with the pointer at `from` already.
+    fn drag_pressed(&self, from: Point, to: Point, button: MouseButton) -> Result<()> {
         let (down, up) = button_flags(button);
         self.send(&[mouse(0, 0, 0, down)])?;
         let steps = self.pacing.drag_steps;
@@ -1048,9 +1222,10 @@ impl WinInjector {
         self.send(&[mouse(0, 0, 0, up)])
     }
 
-    fn scroll(&self, at: Point, dx: i32, dy: i32) -> Result<()> {
+    fn scroll(&mut self, at: Point, dx: i32, dy: i32) -> Result<()> {
         self.check_point(at)?;
         self.move_to(at)?;
+        let aimed = self.aim(at)?;
         // One event per notch, as a real wheel sends them. Chromium browsers scroll at most about
         // a viewport per wheel event, so a single event carrying 40 notches moved an inner list
         // no further than 5 did (measured in Edge). Real input between notches stops the rest.
@@ -1069,11 +1244,21 @@ impl WinInjector {
         ];
         for (delta, count, flag) in notches {
             for _ in 0..count {
+                // What is under the pointer may close or change with a notch.
+                let now = self.aim(at);
                 if self.tripped() {
                     return Ok(());
                 }
+                if !matches!(now, Ok(now) if now.map(|a| a.top) == aimed.map(|a| a.top)) {
+                    return Err(Error::Unconfirmed(
+                        "another window came under the pointer; the rest was not scrolled",
+                    ));
+                }
                 self.send(&[mouse(0, 0, delta as u32, flag)])?;
             }
+        }
+        if let Some(window) = aimed {
+            return self.worked_off(window, 1 + dx.unsigned_abs() + dy.unsigned_abs());
         }
         Ok(())
     }
@@ -1483,6 +1668,71 @@ fn window_pid(hwnd: HWND) -> Option<i32> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (pid != 0).then_some(pid as i32)
+}
+
+/// What a press goes to: the top-level window, and the part of it under the pointer, which may
+/// belong to another process.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Aimed {
+    top: HWND,
+    part: HWND,
+}
+
+fn root_of(hwnd: HWND) -> HWND {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.is_invalid() {
+        hwnd
+    } else {
+        root
+    }
+}
+
+/// The top-level window that gets a press at `p`: one that lets the pointer through, as our own
+/// overlay does, is passed over.
+fn recipient(p: POINT) -> Option<HWND> {
+    let mut hwnd = root_of(unsafe { WindowFromPoint(p) });
+    let mut top = true;
+    for _ in 0..4096 {
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let through =
+            unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0;
+        let there = top
+            || unsafe { IsWindowVisible(hwnd) }.as_bool()
+                && !unsafe { IsIconic(hwnd) }.as_bool()
+                && !cloaked(hwnd)
+                && frame(hwnd).is_some_and(|r| contains(&r, p));
+        if there && !through {
+            return Some(hwnd);
+        }
+        top = false;
+        hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok()?;
+    }
+    None
+}
+
+/// Whether a mouse button is down.
+fn button_held() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
+/// Whether `other` is `window` or one that it owns.
+fn belongs_to(other: HWND, window: HWND) -> bool {
+    let mut front = other;
+    // An owner chain is short; the limit is for one that changes under the walk.
+    for _ in 0..16 {
+        if front.is_invalid() {
+            return false;
+        }
+        if front == window {
+            return true;
+        }
+        front = unsafe { GetWindow(front, GW_OWNER) }.unwrap_or_default();
+    }
+    false
 }
 
 fn token_elevated(process: HANDLE) -> Option<bool> {

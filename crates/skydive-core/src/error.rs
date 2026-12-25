@@ -16,8 +16,9 @@ pub enum Error {
     #[error("injection failed: {0}")]
     InjectionFailed(String),
 
-    /// Text was sent, but the focused field does not show it (or cannot be read). It may still
-    /// have arrived: the host looks before it goes on and does not send the text again blindly.
+    /// Text was sent, but the focused field does not show it (or cannot be read), or a click was
+    /// sent and the app lost the front or was too busy meanwhile. It may still have arrived: the
+    /// host looks before it goes on and does not send it again blindly.
     #[error("not confirmed: {0}")]
     Unconfirmed(&'static str),
 
