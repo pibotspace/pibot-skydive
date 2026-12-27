@@ -30,7 +30,7 @@ macOS 上的已知限制：前台是没有打开窗口的访达时，借用前�
 | JavaScript 或 TypeScript（Node.js、Electron） | `skydive.node` 模块 |
 | Python、Go、Swift、C#、Java 等其他语言 | `skydive` 程序，每行一条 JSON，不需要 Node.js |
 
-只有 Node.js 模块需要 Node.js。目前没有发布到 crates.io 或 npm，也没有编译好的文件；1.0 之前接口还可能变。请从源码编译，并固定到某个提交。需要 Rust 1.85 或更新版本。
+只有 Node.js 模块需要 Node.js。它在 macOS、Windows x64 和 Linux x64 上编译好的文件在[发布页](https://github.com/pibotspace/pibot-skydive/releases)。目前没有发布到 crates.io 或 npm；1.0 之前接口还可能变，请固定到某个提交。从源码编译需要 Rust 1.85 或更新版本。
 
 ### Rust
 
@@ -202,3 +202,7 @@ docs/                  架构文档和桌面任务集（中英文）
 
 - [架构](docs/architecture.zh-CN.md) · [Architecture](docs/architecture.md)
 - [桌面任务集](docs/benchmark.zh-CN.md) · [Desktop task suite](docs/benchmark.md)
+
+## 许可
+
+[Apache License 2.0](LICENSE)。发布页上每个编译好的文件都附有其中第三方代码的许可说明。

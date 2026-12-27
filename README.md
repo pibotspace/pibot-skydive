@@ -47,9 +47,10 @@ the front back to it. The report says so (`borrow.restored` is false).
 | JavaScript or TypeScript (Node.js, Electron) | the `skydive.node` module |
 | Python, Go, Swift, C#, Java, anything else | the `skydive` program, one JSON message per line, no Node.js |
 
-Only the Node.js module needs Node.js. There are no packages on crates.io or npm and no prebuilt
-binaries yet, and the API can still change before 1.0: build from source and pin a commit. Rust 1.85
-or newer is needed.
+Only the Node.js module needs Node.js. Builds of it for macOS, Windows x64 and Linux x64 are
+on the [releases page](https://github.com/pibotspace/pibot-skydive/releases). There are no packages
+on crates.io or npm yet, and the API can still change before 1.0: pin a commit. Building from source
+needs Rust 1.85 or newer.
 
 ### Rust
 
@@ -250,3 +251,8 @@ docs/                  architecture and task suite (English and Chinese)
 
 - [Architecture](docs/architecture.md) · [架构](docs/architecture.zh-CN.md)
 - [Desktop task suite](docs/benchmark.md) · [桌面任务集](docs/benchmark.zh-CN.md)
+
+## License
+
+[Apache License 2.0](LICENSE). Each build on the releases page comes with the notices of the
+third-party code in it.
