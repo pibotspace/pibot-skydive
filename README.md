@@ -1,6 +1,7 @@
 # PiBot Skydive
 
-**A native real-time layer for agents that operate a computer.** It hands control back the moment
+**An open-source computer-use engine for AI agents, written in Rust.** It lets an agent click, type,
+scroll and see on a real desktop while the person keeps working. It hands control back the moment
 the person touches the mouse or keyboard, injects tagged input at native speed with safety checks
 before every event, works in background windows without taking the desktop, and streams only the
 windows the person granted. Rust core for macOS, Windows and Linux (X11), usable from Rust, Node.js
@@ -8,6 +9,11 @@ and, as a small program that speaks JSON, any other language. Built for Pi Bot; 
 depends on Pi Bot.
 
 [English](README.md) · [中文](README.zh-CN.md)
+
+![Pi Bot reads and answers mail in the Mail app, asks before sending, and stops on request](docs/assets/pi-bot-demo.gif)
+
+*[Pi Bot](https://github.com/pibotspace/PiBot), a desktop app that uses this engine. Real recording
+with invented mails; waiting and some approval steps are cut.*
 
 - **Instant handback.** Only events carrying the engine's own tag count as the Bot's; anything
   else is the person, and the running batch stops. Measured from a real key press to the stop:
@@ -21,6 +27,34 @@ depends on Pi Bot.
   (about 0.3–0.5 s) and gives the app and pointer back.
 - **Granted windows only.** Live capture with ScreenCaptureKit (macOS), Windows.Graphics.Capture
   (Windows) or XComposite (Linux), filtered to the granted apps, with frame diffing.
+
+## Try it in a minute
+
+Node.js on a Mac with Apple silicon. Other builds are on the
+[releases page](https://github.com/pibotspace/pibot-skydive/releases). This only listens; it clicks
+and types nothing.
+
+```bash
+curl -L -o skydive.node https://github.com/pibotspace/pibot-skydive/releases/latest/download/skydive-darwin-arm64.node
+```
+
+```js
+// try.cjs
+const { InputGuardEngine, permissions } = require("./skydive.node");
+
+console.log(permissions());
+const engine = new InputGuardEngine([]);
+engine.start();
+console.log("Listening. Move your mouse or press a key.");
+engine.waitForTrip(20000).then((reason) => {
+  console.log("Stopped by:", reason);
+  engine.stop();
+});
+```
+
+Run `node try.cjs` and touch the mouse: it prints `Stopped by: user_input`. macOS needs Input Monitoring
+for your terminal (System Settings › Privacy & Security). To let an agent act, go on with
+[Use it in your project](#use-it-in-your-project).
 
 ## Status (2026-12-21)
 

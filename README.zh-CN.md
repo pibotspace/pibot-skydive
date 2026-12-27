@@ -1,13 +1,41 @@
 # PiBot Skydive
 
-**给会操作电脑的智能体用的原生实时层。** 人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心支持 macOS、Windows 和 Linux（X11）；Rust 和 Node.js 可以直接用，其他语言通过一个收发 JSON 的小程序接入。它为 Pi Bot 而写，但不依赖 Pi Bot。
+**开源的电脑操作（computer use）引擎，给 AI 智能体用，用 Rust 编写。** 智能体可以在真实桌面上点击、打字、滚动和看画面，人同时照常用电脑。人一碰鼠标或键盘，它就立刻把控制交还；用原生速度注入带标记的输入，每个事件发出前都做安全检查；能在后台窗口里操作，不抢桌面；画面只采集用户授权的窗口。Rust 核心支持 macOS、Windows 和 Linux（X11）；Rust 和 Node.js 可以直接用，其他语言通过一个收发 JSON 的小程序接入。它为 Pi Bot 而写，但不依赖 Pi Bot。
 
 [English](README.md) · [中文](README.zh-CN.md)
+
+![Pi Bot 在邮件应用里读信、回信，发送前先问，说停就停](docs/assets/pi-bot-demo.gif)
+
+*[Pi Bot](https://github.com/pibotspace/PiBot) 是使用这个引擎的桌面应用。真实录屏，邮件内容是虚构的，等待和部分审批步骤已剪掉。*
 
 - **立刻交还。** 只有带本引擎标记的事件才算 Bot 的，其余一律当作真人，正在执行的动作批马上停下。macOS 上从真人按键到停下实测 0.25～0.33 毫秒。
 - **安全注入。** 每个事件发出前，在 Rust 里检查：这个应用有没有授权，鼠标落点下是不是这个应用，有没有聚焦在密码框上。被拒绝时什么都不发。
 - **后台优先。** 操作通过无障碍接口送进被用户应用挡在后面的窗口，耗时 30～160 毫秒，不动用户的鼠标，也不换前台应用：macOS 上点击、菜单、滑块、滚动和打字都可以；Windows 和 Linux 上取决于应用开放了什么（例如记事本、GNOME 文本编辑器里打字，Firefox 里点击、拖滑块和滚动）。做不到的步骤只为这一步借用前台（约 0.3～0.5 秒），做完把前台应用和鼠标位置还回去。
 - **只看授权的窗口。** 实时采流用 ScreenCaptureKit（macOS）、Windows.Graphics.Capture（Windows）或 XComposite（Linux），只采集授权应用的窗口，并做帧差。
+
+## 一分钟试用
+
+下面用的是 Apple 芯片的 Mac 和 Node.js，其他系统的文件在[发布页](https://github.com/pibotspace/pibot-skydive/releases)。这个例子只监听，不会点击或打字。
+
+```bash
+curl -L -o skydive.node https://github.com/pibotspace/pibot-skydive/releases/latest/download/skydive-darwin-arm64.node
+```
+
+```js
+// try.cjs
+const { InputGuardEngine, permissions } = require("./skydive.node");
+
+console.log(permissions());
+const engine = new InputGuardEngine([]);
+engine.start();
+console.log("Listening. Move your mouse or press a key.");
+engine.waitForTrip(20000).then((reason) => {
+  console.log("Stopped by:", reason);
+  engine.stop();
+});
+```
+
+运行 `node try.cjs`，然后动一下鼠标，会打印 `Stopped by: user_input`。macOS 需要给终端打开“输入监控”权限（系统设置 › 隐私与安全性）。要让智能体真正操作，请看[在你的项目里使用](#在你的项目里使用)。
 
 ## 现状（2026-12-21）
 
