@@ -447,6 +447,13 @@ impl CaptureSessionJs {
         ))
     }
 
+    /// Allows callers to skip a rate boost on an already animated surface.
+    #[napi]
+    pub fn ongoing_motion(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.as_ref().is_some_and(|s| s.latest().ongoing_motion())
+    }
+
     /// True only after a new visual reaction and quiet delivery. Never proves an action succeeded.
     #[napi(ts_return_type = "Promise<boolean>")]
     pub fn wait_for_settle(&self) -> AsyncTask<SettleTask> {
