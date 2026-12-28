@@ -31,7 +31,9 @@ function hostPid() {
   return pid;
 }
 
-const host = hostPid();
+// A test runner can supply its own window process instead of reading the foreground app.
+const host = process.argv[3] === undefined ? hostPid() : Number(process.argv[3]);
+assert.ok(Number.isSafeInteger(host) && host > 0, "expected a test window PID");
 step(`host app pid: ${host}`);
 
 assert.throws(() => mod.CaptureSession.start({ pids: [1], fps: 0 }, () => {}), /fps/);
@@ -154,6 +156,26 @@ assert.equal(frames.length, frozen, "no callbacks may arrive after stop()");
 assert.doesNotThrow(() => session.stop(), "stop() must be safe to call twice");
 assert.throws(() => session.update([host]), /capture stopped/);
 step("stop() ends the session; update() after stop is rejected");
+
+// Reopen in the same host, not just in a fresh process. Exercise both direct
+// capture and the desktop's first-frame discard. Never persist test pixels.
+for (let i = 0; i < 24; i++) {
+  const started = performance.now();
+  const reopened = mod.CaptureSession.start({ pids: [host], fps: 10 });
+  try {
+    assert.deepEqual(reopened.missingPids, []);
+    if (i % 2) await reopened.snapshot(600);
+    const image = await reopened.snapshotImage({ timeoutMs: 600, maxEdge: 800 });
+    assert.ok(image.data.length > 0 && image.coverage > 0);
+    assert.ok(performance.now() - started < 2500, "reopen exceeded the desktop deadline");
+  } finally {
+    reopened.stop();
+  }
+  assert.equal(reopened.running, false);
+  assert.doesNotThrow(() => reopened.stop());
+  await assert.rejects(reopened.snapshot(100), /stopped/);
+}
+step("24 restarts returned fresh images and stopped cleanly");
 
 // 进程必须能自己退出：若 stop() 后仍有东西吊着事件循环，3 秒后报错退出。
 setTimeout(() => {
