@@ -426,6 +426,16 @@ impl CaptureSessionJs {
             .map_err(core_error)
     }
 
+    /// Asynchronous rate hint for an existing capture. Does not change its filter.
+    #[napi]
+    pub fn request_frame_rate(&self, fps: u32) -> napi::Result<()> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let session = inner
+            .as_ref()
+            .ok_or_else(|| Error::new(Status::GenericFailure, "capture stopped"))?;
+        session.request_frame_rate(fps).map_err(core_error)
+    }
+
     /// The newest image as of the first frame delivered after this call (an unchanged or idle
     /// frame counts). Rejects with "timeout", "paused" (nothing useful on screen) or "stopped".
     #[napi(ts_return_type = "Promise<CaptureImage>")]

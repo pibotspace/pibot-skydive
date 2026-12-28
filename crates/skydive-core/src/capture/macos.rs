@@ -308,6 +308,7 @@ fn filter_for(
 /// A running capture; dropping it stops the stream.
 struct RawStream {
     stream: Retained<SCStream>,
+    dimensions: (usize, usize),
     _output: Retained<CaptureOutput>,
     _queue: DispatchRetained<DispatchQueue>,
     display_id: u32,
@@ -320,6 +321,19 @@ struct RawStream {
 unsafe impl Send for RawStream {}
 
 impl RawStream {
+    fn configuration((width, height): (usize, usize), fps: u32) -> Retained<SCStreamConfiguration> {
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(width);
+            config.setHeight(height);
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setShowsCursor(false);
+            config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
+            config.setQueueDepth(5);
+        }
+        config
+    }
+
     fn start(
         display_id: Option<u32>,
         pids: &[i32],
@@ -333,17 +347,13 @@ impl RawStream {
         let content = shareable_content()?;
         let display_id = resolve_display(&content, display_id, pids);
         let (filter, missing) = filter_for(&content, display_id, pids, exclude_windows)?;
-        let config = unsafe { SCStreamConfiguration::new() };
         let rect = unsafe { filter.contentRect() };
         let scale = unsafe { filter.pointPixelScale() } as f64;
-        unsafe {
-            config.setWidth((rect.size.width * scale).round() as usize);
-            config.setHeight((rect.size.height * scale).round() as usize);
-            config.setPixelFormat(kCVPixelFormatType_32BGRA);
-            config.setShowsCursor(false);
-            config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
-            config.setQueueDepth(5);
-        }
+        let dimensions = (
+            (rect.size.width * scale).round() as usize,
+            (rect.size.height * scale).round() as usize,
+        );
+        let config = Self::configuration(dimensions, fps);
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -365,6 +375,7 @@ impl RawStream {
         wait_done(|done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })?;
         Ok(Self {
             stream,
+            dimensions,
             _output: output,
             _queue: queue,
             display_id,
@@ -492,6 +503,22 @@ impl CaptureSession {
     /// call [`update`](Self::update) once they have a window.
     pub fn missing_pids(&self) -> &[i32] {
         &self.stream.missing
+    }
+
+    /// Request a different delivery cap without replacing the grant filter.
+    /// This is a scheduling hint. Callers must observe actual frame arrivals
+    /// and tolerate a delayed or ignored rate change.
+    pub fn request_frame_rate(&self, fps: u32) -> Result<()> {
+        if !(1..=60).contains(&fps) {
+            return Err(Error::Capture("fps must be between 1 and 60".into()));
+        }
+        let config = RawStream::configuration(self.stream.dimensions, fps);
+        unsafe {
+            self.stream
+                .stream
+                .updateConfiguration_completionHandler(&config, None)
+        };
+        Ok(())
     }
 
     /// Changes the granted processes and excluded windows without restarting the stream;
