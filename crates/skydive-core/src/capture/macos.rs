@@ -262,7 +262,7 @@ fn resolve_display(content: &SCShareableContent, display_id: Option<u32>, pids: 
         })
         .filter(|(_, area)| *area > 0.0)
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or_else(CGMainDisplayID, |(id, _)| id)
+        .map_or_else(|| CGMainDisplayID(), |(id, _)| id)
 }
 
 fn filter_for(
