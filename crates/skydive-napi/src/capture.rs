@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use napi::bindgen_prelude::{AsyncTask, Buffer, Function, Unknown};
 use napi::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunctionCallMode};
@@ -151,6 +152,25 @@ pub struct CaptureImage {
 
 /// Waits off the JS thread for the first delivery after the request.
 pub struct SnapshotTask(SnapshotWait);
+
+/// Only timing metadata crosses the binding. The wait never owns the session lock.
+pub struct SettleTask(Option<Arc<LatestFrame>>, Instant);
+
+impl Task for SettleTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> napi::Result<bool> {
+        Ok(self
+            .0
+            .as_ref()
+            .is_some_and(|image| image.wait_for_settle(self.1)))
+    }
+
+    fn resolve(&mut self, _env: Env, out: bool) -> napi::Result<bool> {
+        Ok(out)
+    }
+}
 
 impl Task for SnapshotTask {
     type Output = Snapshot;
@@ -417,6 +437,16 @@ impl CaptureSessionJs {
         ))
     }
 
+    /// True only after a new visual reaction and quiet delivery. Never proves an action succeeded.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn wait_for_settle(&self) -> AsyncTask<SettleTask> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AsyncTask::new(SettleTask(
+            inner.as_ref().map(|s| s.latest()),
+            Instant::now(),
+        ))
+    }
+
     /// Like `snapshot`, but cropped to `region` (global logical points), scaled to `maxEdge`
     /// and JPEG-encoded within `maxBytes`, off the JS thread: the picture to send a model.
     #[napi(ts_return_type = "Promise<SnapshotImage>")]
@@ -523,6 +553,16 @@ impl WindowCaptureJs {
         Ok(snapshot_task(
             inner.as_ref().map(|s| s.latest()),
             timeout_ms,
+        ))
+    }
+
+    /// True only after a new visual reaction and quiet delivery. Never proves an action succeeded.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn wait_for_settle(&self) -> AsyncTask<SettleTask> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AsyncTask::new(SettleTask(
+            inner.as_ref().map(|s| s.latest()),
+            Instant::now(),
         ))
     }
 

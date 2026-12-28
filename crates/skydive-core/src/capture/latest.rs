@@ -17,6 +17,9 @@ pub struct Snapshot {
 #[derive(Default)]
 struct State {
     seq: u64,
+    changed_at: Option<Instant>,
+    idle_at: Option<Instant>,
+    interrupted_at: Option<Instant>,
     base: Option<(u32, u32, Vec<u8>)>,
     paused: bool,
     closed: bool,
@@ -69,6 +72,13 @@ impl LatestFrame {
                 true
             }
         };
+        let now = Instant::now();
+        if !ok || state.paused {
+            state.interrupted_at = Some(now);
+        } else {
+            state.changed_at = Some(now);
+        }
+        state.idle_at = None;
         state.seq += 1;
         self.changed.notify_all();
         ok
@@ -80,8 +90,40 @@ impl LatestFrame {
         if state.closed {
             return;
         }
+        state.idle_at = Some(Instant::now());
         state.seq += 1;
         self.changed.notify_all();
+    }
+
+    /// A pacing hint for adjacent inputs. Only a new change followed by an idle
+    /// delivery can shorten the wait. A stalled stream is not a stable image.
+    /// Keep no additional pixels and measure from submission, including queue time.
+    pub fn wait_for_settle(&self, start: Instant) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.closed
+                || state.paused
+                || state.base.is_none()
+                || state.interrupted_at.is_some_and(|at| at >= start)
+            {
+                return false;
+            }
+            let change = state.changed_at.filter(|at| *at >= start);
+            let budget = if change.is_some() { 250 } else { 100 };
+            let Some(left) = Duration::from_millis(budget).checked_sub(start.elapsed()) else {
+                return false;
+            };
+            if let (Some(at), Some(idle)) = (change, state.idle_at) {
+                if idle.saturating_duration_since(at) >= Duration::from_millis(45) {
+                    return true;
+                }
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
     }
 
     /// Number of deliveries so far.
@@ -180,5 +222,48 @@ impl LatestFrame {
 impl Default for LatestFrame {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn frame() -> FrameEvent {
+        FrameEvent::Key {
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        }
+    }
+
+    #[test]
+    fn quiet_requires_a_reaction_and_a_later_idle_delivery() {
+        let image = LatestFrame::new();
+        image.apply(&frame());
+        let start = Instant::now();
+        image.heartbeat();
+        assert!(!image.wait_for_settle(start));
+        let start = Instant::now();
+        image.apply(&frame());
+        std::thread::sleep(Duration::from_millis(50));
+        image.heartbeat();
+        assert!(image.wait_for_settle(start));
+        image.apply(&frame());
+        assert!(!image.wait_for_settle(start));
+    }
+
+    #[test]
+    fn interrupted_streams_cannot_certify_an_old_step() {
+        let image = LatestFrame::new();
+        let start = Instant::now();
+        image.apply(&frame());
+        image.apply(&FrameEvent::Paused);
+        image.apply(&frame());
+        std::thread::sleep(Duration::from_millis(50));
+        image.heartbeat();
+        assert!(!image.wait_for_settle(start));
+        image.close();
+        assert!(!image.wait_for_settle(Instant::now()));
     }
 }
