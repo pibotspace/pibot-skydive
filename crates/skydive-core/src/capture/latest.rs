@@ -17,6 +17,7 @@ pub struct Snapshot {
 #[derive(Default)]
 struct State {
     seq: u64,
+    previous_change: Option<Instant>,
     changed_at: Option<Instant>,
     idle_at: Option<Instant>,
     interrupted_at: Option<Instant>,
@@ -76,7 +77,7 @@ impl LatestFrame {
         if !ok || state.paused {
             state.interrupted_at = Some(now);
         } else {
-            state.changed_at = Some(now);
+            state.previous_change = state.changed_at.replace(now);
         }
         state.idle_at = None;
         state.seq += 1;
@@ -109,7 +110,10 @@ impl LatestFrame {
                 return false;
             }
             let change = state.changed_at.filter(|at| *at >= start);
-            let budget = if change.is_some() { 250 } else { 100 };
+            // A single paint at a low delivery rate cannot justify waiting a
+            // second full frame interval. Extend only for observed motion.
+            let moving = state.previous_change.is_some_and(|at| at >= start);
+            let budget = if moving { 250 } else { 100 };
             let Some(left) = Duration::from_millis(budget).checked_sub(start.elapsed()) else {
                 return false;
             };
@@ -251,6 +255,23 @@ mod settle_tests {
         assert!(image.wait_for_settle(start));
         image.apply(&frame());
         assert!(!image.wait_for_settle(start));
+    }
+
+    #[test]
+    fn only_repeated_changes_extend_the_normal_budget() {
+        let image = LatestFrame::new();
+        let start = Instant::now() - Duration::from_millis(125);
+        let now = Instant::now();
+        image.apply(&frame());
+        {
+            let mut state = image.lock();
+            state.changed_at = Some(now - Duration::from_millis(70));
+            state.idle_at = Some(now);
+            state.previous_change = Some(start - Duration::from_millis(1));
+        }
+        assert!(!image.wait_for_settle(start));
+        image.lock().previous_change = Some(start);
+        assert!(image.wait_for_settle(start));
     }
 
     #[test]
