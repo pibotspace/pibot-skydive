@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use napi::bindgen_prelude::{AsyncTask, Buffer, Function, Unknown};
 use napi::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunctionCallMode};
@@ -151,6 +152,25 @@ pub struct CaptureImage {
 
 /// Waits off the JS thread for the first delivery after the request.
 pub struct SnapshotTask(SnapshotWait);
+
+/// Only timing metadata crosses the binding. The wait never owns the session lock.
+pub struct SettleTask(Option<Arc<LatestFrame>>, Instant);
+
+impl Task for SettleTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> napi::Result<bool> {
+        Ok(self
+            .0
+            .as_ref()
+            .is_some_and(|image| image.wait_for_settle(self.1)))
+    }
+
+    fn resolve(&mut self, _env: Env, out: bool) -> napi::Result<bool> {
+        Ok(out)
+    }
+}
 
 impl Task for SnapshotTask {
     type Output = Snapshot;
@@ -406,6 +426,16 @@ impl CaptureSessionJs {
             .map_err(core_error)
     }
 
+    /// Asynchronous rate hint for an existing capture. Does not change its filter.
+    #[napi]
+    pub fn request_frame_rate(&self, fps: u32) -> napi::Result<()> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let session = inner
+            .as_ref()
+            .ok_or_else(|| Error::new(Status::GenericFailure, "capture stopped"))?;
+        session.request_frame_rate(fps).map_err(core_error)
+    }
+
     /// The newest image as of the first frame delivered after this call (an unchanged or idle
     /// frame counts). Rejects with "timeout", "paused" (nothing useful on screen) or "stopped".
     #[napi(ts_return_type = "Promise<CaptureImage>")]
@@ -414,6 +444,23 @@ impl CaptureSessionJs {
         Ok(snapshot_task(
             inner.as_ref().map(|s| s.latest()),
             timeout_ms,
+        ))
+    }
+
+    /// Allows callers to skip a rate boost on an already animated surface.
+    #[napi]
+    pub fn ongoing_motion(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.as_ref().is_some_and(|s| s.latest().ongoing_motion())
+    }
+
+    /// True only after a new visual reaction and quiet delivery. Never proves an action succeeded.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn wait_for_settle(&self) -> AsyncTask<SettleTask> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AsyncTask::new(SettleTask(
+            inner.as_ref().map(|s| s.latest()),
+            Instant::now(),
         ))
     }
 
@@ -523,6 +570,16 @@ impl WindowCaptureJs {
         Ok(snapshot_task(
             inner.as_ref().map(|s| s.latest()),
             timeout_ms,
+        ))
+    }
+
+    /// True only after a new visual reaction and quiet delivery. Never proves an action succeeded.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn wait_for_settle(&self) -> AsyncTask<SettleTask> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AsyncTask::new(SettleTask(
+            inner.as_ref().map(|s| s.latest()),
+            Instant::now(),
         ))
     }
 

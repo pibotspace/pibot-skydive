@@ -3,8 +3,8 @@
 //! Only windows of the granted processes are captured; the desktop, the Dock and every other
 //! app stay out of the frame, and `exclude_windows` (Pi Bot's own overlays) is cut out too.
 
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::{
     DiffConfig, FrameEvent, FrameRef, FrameStatus, LatestFrame, Pipeline, RectF, Snapshot,
@@ -32,12 +32,12 @@ use objc2_foundation::{
 };
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus, SCStreamOutput,
-    SCStreamOutputType, SCWindow,
+    SCStreamConfiguration, SCStreamErrorCode, SCStreamErrorDomain, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use std::sync::Mutex;
 
-const SYSTEM_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// One frame as the system delivered it; valid only during the callback.
 struct RawFrame<'a> {
@@ -195,12 +195,70 @@ fn error_text(err: *mut NSError) -> String {
     }
 }
 
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
+// Keep both attempts inside the desktop host's 2.5 s request, leaving time
+// for the two 600 ms snapshot waits. A lost XPC reply must not hold the
+// input guard for the full system timeout.
+const OPEN_BUDGET: Duration = Duration::from_millis(1200);
+const FIRST_ATTEMPT: Duration = Duration::from_millis(550);
+
+#[derive(Debug)]
+enum OpenError {
+    Interrupted(&'static str),
+    Fatal(Error),
+}
+
+impl From<Error> for OpenError {
+    fn from(error: Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl OpenError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Interrupted(stage) => Error::Capture(format!("{stage} timed out")),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+fn open_with_recovery<T>(
+    mut open: impl FnMut(Instant) -> std::result::Result<T, OpenError>,
+) -> Result<T> {
+    let start = Instant::now();
+    match open(start + FIRST_ATTEMPT) {
+        Err(OpenError::Interrupted(_)) if start.elapsed() < OPEN_BUDGET => {
+            open(start + OPEN_BUDGET).map_err(OpenError::into_error)
+        }
+        result => result.map_err(OpenError::into_error),
+    }
+}
+
+// Only a lost transport is retryable. In particular, never reinterpret
+// permission denials or unavailable targets as a reason to request access.
+fn open_error(error: *mut NSError, stage: &'static str) -> OpenError {
+    // SAFETY: the framework supplies this pointer for the callback's lifetime.
+    if unsafe { error.as_ref() }.is_some_and(|e| {
+        &*e.domain() == unsafe { SCStreamErrorDomain }
+            && matches!(
+                SCStreamErrorCode(e.code()),
+                SCStreamErrorCode::FailedApplicationConnectionInterrupted
+                    | SCStreamErrorCode::FailedApplicationConnectionInvalid
+            )
+    }) {
+        return OpenError::Interrupted(stage);
+    }
+    OpenError::Fatal(Error::Capture(error_text(error)))
+}
+
+fn shareable_content(
+    deadline: Instant,
+) -> std::result::Result<Retained<SCShareableContent>, OpenError> {
     let (tx, rx) = mpsc::channel();
     let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         // SAFETY: a non-null content pointer is a valid object we retain.
-        let got =
-            unsafe { Retained::retain(content) }.ok_or_else(|| Error::Capture(error_text(err)));
+        let got = unsafe { Retained::retain(content) }
+            .ok_or_else(|| open_error(err, "shareable content"));
         let _ = tx.send(got);
     });
     unsafe {
@@ -208,21 +266,35 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
             true, false, &block,
         )
     };
-    rx.recv_timeout(SYSTEM_TIMEOUT)
-        .map_err(|_| Error::Capture("shareable content timed out".into()))?
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| OpenError::Interrupted("shareable content"))?
 }
 
-fn wait_done(run: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+fn already_stopped(err: *mut NSError) -> bool {
+    // SAFETY: ScreenCaptureKit supplies this error for the callback's lifetime.
+    unsafe { err.as_ref() }.is_some_and(|error| {
+        error.code() == SCStreamErrorCode::AttemptToStopStreamState.0
+            && &*error.domain() == unsafe { SCStreamErrorDomain }
+    })
+}
+
+fn wait_done(
+    deadline: Instant,
+    stopping: bool,
+    run: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>),
+) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let block = RcBlock::new(move |err: *mut NSError| {
-        let _ = tx.send(if err.is_null() {
+        // A disconnected stream can already be stopped. This state is
+        // successful only for stop, never for a filter change or a start.
+        let _ = tx.send(if err.is_null() || (stopping && already_stopped(err)) {
             Ok(())
         } else {
             Err(Error::Capture(error_text(err)))
         });
     });
     run(&block);
-    rx.recv_timeout(SYSTEM_TIMEOUT)
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| Error::Capture("capture call timed out".into()))?
 }
 
@@ -262,7 +334,7 @@ fn resolve_display(content: &SCShareableContent, display_id: Option<u32>, pids: 
         })
         .filter(|(_, area)| *area > 0.0)
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or_else(CGMainDisplayID, |(id, _)| id)
+        .map_or_else(|| CGMainDisplayID(), |(id, _)| id)
 }
 
 fn filter_for(
@@ -308,6 +380,7 @@ fn filter_for(
 /// A running capture; dropping it stops the stream.
 struct RawStream {
     stream: Retained<SCStream>,
+    dimensions: (usize, usize),
     _output: Retained<CaptureOutput>,
     _queue: DispatchRetained<DispatchQueue>,
     display_id: u32,
@@ -319,7 +392,36 @@ struct RawStream {
 // by the system on our serial queue.
 unsafe impl Send for RawStream {}
 
+// Resolve the first-sample/timeout race exactly once. Only an attempt
+// that has never reached the shared delta pipeline may be replaced.
+fn first_delivery(
+    on_frame: Arc<impl Fn(RawFrame<'_>) + Send + Sync + 'static>,
+) -> (FrameFn, Arc<OnceLock<bool>>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let accepted = Arc::new(OnceLock::new());
+    let gate = Arc::clone(&accepted);
+    let frames = Box::new(move |raw: RawFrame<'_>| {
+        if *gate.get_or_init(|| tx.send(()).is_ok()) {
+            on_frame(raw);
+        }
+    });
+    (frames, accepted, rx)
+}
+
 impl RawStream {
+    fn configuration((width, height): (usize, usize), fps: u32) -> Retained<SCStreamConfiguration> {
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(width);
+            config.setHeight(height);
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setShowsCursor(false);
+            config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
+            config.setQueueDepth(5);
+        }
+        config
+    }
+
     fn start(
         display_id: Option<u32>,
         pids: &[i32],
@@ -327,23 +429,40 @@ impl RawStream {
         fps: u32,
         on_frame: impl Fn(RawFrame<'_>) + Send + Sync + 'static,
     ) -> Result<Self> {
+        let sink = Arc::new(on_frame);
+        open_with_recovery(|deadline| {
+            Self::open(
+                display_id,
+                pids,
+                exclude_windows,
+                fps,
+                Arc::clone(&sink),
+                deadline,
+            )
+        })
+    }
+
+    fn open(
+        display_id: Option<u32>,
+        pids: &[i32],
+        exclude_windows: &[u32],
+        fps: u32,
+        on_frame: Arc<impl Fn(RawFrame<'_>) + Send + Sync + 'static>,
+        deadline: Instant,
+    ) -> std::result::Result<Self, OpenError> {
         if !permission_granted() {
-            return Err(Error::PermissionDenied("screen recording"));
+            return Err(Error::PermissionDenied("screen recording").into());
         }
-        let content = shareable_content()?;
+        let content = shareable_content(deadline)?;
         let display_id = resolve_display(&content, display_id, pids);
         let (filter, missing) = filter_for(&content, display_id, pids, exclude_windows)?;
-        let config = unsafe { SCStreamConfiguration::new() };
         let rect = unsafe { filter.contentRect() };
         let scale = unsafe { filter.pointPixelScale() } as f64;
-        unsafe {
-            config.setWidth((rect.size.width * scale).round() as usize);
-            config.setHeight((rect.size.height * scale).round() as usize);
-            config.setPixelFormat(kCVPixelFormatType_32BGRA);
-            config.setShowsCursor(false);
-            config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
-            config.setQueueDepth(5);
-        }
+        let dimensions = (
+            (rect.size.width * scale).round() as usize,
+            (rect.size.height * scale).round() as usize,
+        );
+        let config = Self::configuration(dimensions, fps);
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -352,7 +471,10 @@ impl RawStream {
                 None,
             )
         };
-        let output = CaptureOutput::new(Box::new(on_frame));
+        // A start reply can arrive without a single sample after a service
+        // interruption. Do not let a retired attempt feed the live pipeline.
+        let (frames, accepted, first_rx) = first_delivery(on_frame);
+        let output = CaptureOutput::new(frames);
         let queue = DispatchQueue::new("space.pibot.skydive.capture", None);
         unsafe {
             stream.addStreamOutput_type_sampleHandlerQueue_error(
@@ -362,9 +484,52 @@ impl RawStream {
             )
         }
         .map_err(|e| Error::Capture(e.localizedDescription().to_string()))?;
-        wait_done(|done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })?;
+        let (tx, rx) = mpsc::channel();
+        let done = RcBlock::new(move |err: *mut NSError| {
+            let result = if err.is_null() {
+                Ok(())
+            } else {
+                Err(open_error(err, "capture start"))
+            };
+            let _ = tx.send(result);
+        });
+        unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let start = rx
+            .recv_timeout(remaining())
+            .map_err(|_| OpenError::Interrupted("capture start"))
+            .and_then(|result| result)
+            .and_then(|()| {
+                if pids.len() > missing.len() {
+                    first_rx
+                        .recv_timeout(remaining())
+                        .map_err(|_| OpenError::Interrupted("first delivery"))?;
+                } else {
+                    // A session can start with an empty filter and add a target
+                    // later. Do not close its gate when first_rx goes away.
+                    accepted.get_or_init(|| true);
+                }
+                Ok(())
+            });
+        if let Err(error) = start {
+            let emitted = *accepted.get_or_init(|| false);
+            unsafe {
+                let _ = stream.removeStreamOutput_type_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
+                );
+                stream.stopCaptureWithCompletionHandler(None);
+            }
+            // Never join two streams into a single delta history.
+            return Err(if emitted {
+                OpenError::Fatal(error.into_error())
+            } else {
+                error
+            });
+        }
         Ok(Self {
             stream,
+            dimensions,
             _output: output,
             _queue: queue,
             display_id,
@@ -375,9 +540,10 @@ impl RawStream {
 
     /// Replaces which apps are captured and which windows are cut out, without restarting.
     fn update(&self, pids: &[i32], exclude_windows: &[u32]) -> Result<Vec<i32>> {
-        let content = shareable_content()?;
+        let deadline = Instant::now() + OPEN_BUDGET;
+        let content = shareable_content(deadline).map_err(OpenError::into_error)?;
         let (filter, missing) = filter_for(&content, self.display_id, pids, exclude_windows)?;
-        wait_done(|done| unsafe {
+        wait_done(deadline, false, |done| unsafe {
             self.stream
                 .updateContentFilter_completionHandler(&filter, Some(done))
         })?;
@@ -386,14 +552,16 @@ impl RawStream {
 
     fn stop(mut self) -> Result<()> {
         self.stopped = true;
-        wait_done(|done| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(done)) })
+        wait_done(Instant::now() + STOP_TIMEOUT, true, |done| unsafe {
+            self.stream.stopCaptureWithCompletionHandler(Some(done))
+        })
     }
 }
 
 impl Drop for RawStream {
     fn drop(&mut self) {
         if !self.stopped {
-            let _ = wait_done(|done| unsafe {
+            let _ = wait_done(Instant::now() + STOP_TIMEOUT, true, |done| unsafe {
                 self.stream.stopCaptureWithCompletionHandler(Some(done))
             });
         }
@@ -494,6 +662,22 @@ impl CaptureSession {
         &self.stream.missing
     }
 
+    /// Request a different delivery cap without replacing the grant filter.
+    /// This is a scheduling hint. Callers must observe actual frame arrivals
+    /// and tolerate a delayed or ignored rate change.
+    pub fn request_frame_rate(&self, fps: u32) -> Result<()> {
+        if !(1..=60).contains(&fps) {
+            return Err(Error::Capture("fps must be between 1 and 60".into()));
+        }
+        let config = RawStream::configuration(self.stream.dimensions, fps);
+        unsafe {
+            self.stream
+                .stream
+                .updateConfiguration_completionHandler(&config, None)
+        };
+        Ok(())
+    }
+
     /// Changes the granted processes and excluded windows without restarting the stream;
     /// returns the processes it could not include.
     pub fn update(&self, pids: &[i32], exclude_windows: &[u32]) -> Result<Vec<i32>> {
@@ -515,5 +699,75 @@ impl CaptureSession {
     pub fn stop(self) -> Result<()> {
         self.latest.close();
         self.stream.stop()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn idle() -> RawFrame<'static> {
+        RawFrame {
+            width: 0,
+            height: 0,
+            stride: 0,
+            bgra: &[],
+            status: 1,
+            dirty: None,
+        }
+    }
+
+    #[test]
+    fn lost_reply_retries_once_with_shared_budget() {
+        let mut deadlines = Vec::new();
+        let result = open_with_recovery(|end| {
+            deadlines.push(end);
+            if deadlines.len() == 1 {
+                Err(OpenError::Interrupted("start"))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(deadlines[1] - deadlines[0], OPEN_BUDGET - FIRST_ATTEMPT);
+        let mut calls = 0;
+        let _: Error = open_with_recovery::<()>(|_| {
+            calls += 1;
+            Err(OpenError::Interrupted("first delivery"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn denied_capture_never_retries() {
+        let mut calls = 0;
+        let result = open_with_recovery::<()>(|_| {
+            calls += 1;
+            Err(Error::PermissionDenied("screen recording").into())
+        });
+        assert!(matches!(result, Err(Error::PermissionDenied(_))));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn retired_output_cannot_feed_a_replacement() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let events = Arc::clone(&count);
+        let sink = Arc::new(move |_: RawFrame<'_>| {
+            events.fetch_add(1, Ordering::Relaxed);
+        });
+        let (old, gate, _rx) = first_delivery(Arc::clone(&sink));
+        assert!(!*gate.get_or_init(|| false));
+        let (live, accepted, first) = first_delivery(sink);
+        old(idle());
+        live(idle());
+        old(idle());
+        live(idle());
+        first.try_recv().unwrap();
+        assert!(first.try_recv().is_err());
+        assert!(*accepted.get_or_init(|| false));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 }

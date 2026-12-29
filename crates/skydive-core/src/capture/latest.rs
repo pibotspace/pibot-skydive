@@ -17,9 +17,50 @@ pub struct Snapshot {
 #[derive(Default)]
 struct State {
     seq: u64,
+    motion_since: Option<Instant>,
+    previous_change: Option<Instant>,
+    changed_at: Option<Instant>,
+    idle_at: Option<Instant>,
+    interrupted_at: Option<Instant>,
     base: Option<(u32, u32, Vec<u8>)>,
     paused: bool,
     closed: bool,
+}
+
+// Allow jitter at the normal ten deliveries per second. One paint or a
+// short transition does not establish a continuously changing background.
+const MOTION_GAP: Duration = Duration::from_millis(150);
+const QUIET: Duration = Duration::from_millis(45);
+
+impl State {
+    fn painted(&mut self, now: Instant) {
+        let previous = self.changed_at.replace(now);
+        self.previous_change = previous;
+        if previous.is_none_or(|last| {
+            now.saturating_duration_since(last) > MOTION_GAP
+                || self
+                    .idle_at
+                    .is_some_and(|idle| idle.saturating_duration_since(last) >= QUIET)
+        }) {
+            self.motion_since = Some(now);
+        }
+        self.idle_at = None;
+    }
+
+    fn ongoing_motion(&self, start: Instant) -> bool {
+        let (Some(first), Some(last)) = (self.motion_since, self.changed_at) else {
+            return false;
+        };
+        !self.closed
+            && !self.paused
+            && self.base.is_some()
+            && start.saturating_duration_since(first) >= MOTION_GAP
+            && last.saturating_duration_since(first) >= MOTION_GAP
+            && start.saturating_duration_since(last) <= MOTION_GAP
+            && !self
+                .idle_at
+                .is_some_and(|idle| idle.saturating_duration_since(last) >= QUIET)
+    }
 }
 
 /// Newest image plus a delivery counter; shared between the capture thread and readers.
@@ -69,6 +110,16 @@ impl LatestFrame {
                 true
             }
         };
+        let now = Instant::now();
+        if !ok || state.paused {
+            state.interrupted_at = Some(now);
+            state.changed_at = None;
+            state.previous_change = None;
+            state.motion_since = None;
+        } else {
+            state.painted(now);
+        }
+        state.idle_at = None;
         state.seq += 1;
         self.changed.notify_all();
         ok
@@ -80,8 +131,52 @@ impl LatestFrame {
         if state.closed {
             return;
         }
+        state.idle_at = Some(Instant::now());
         state.seq += 1;
         self.changed.notify_all();
+    }
+
+    /// True when motion predates the input. Its end is not evidence that
+    /// the target reacted. Use ordinary spacing without raising the rate.
+    pub fn ongoing_motion(&self) -> bool {
+        self.lock().ongoing_motion(Instant::now())
+    }
+
+    /// A pacing hint for adjacent inputs. Only a new change followed by an idle
+    /// delivery can shorten the wait. A stalled stream is not a stable image.
+    /// Keep no additional pixels and measure from submission, including queue time.
+    pub fn wait_for_settle(&self, start: Instant) -> bool {
+        let mut state = self.lock();
+        if state.ongoing_motion(start) {
+            return false;
+        }
+        loop {
+            if state.closed
+                || state.paused
+                || state.base.is_none()
+                || state.interrupted_at.is_some_and(|at| at >= start)
+            {
+                return false;
+            }
+            let change = state.changed_at.filter(|at| *at >= start);
+            // A single paint at a low delivery rate cannot justify waiting a
+            // second full frame interval. Extend only for observed motion.
+            let moving = state.previous_change.is_some_and(|at| at >= start);
+            let budget = if moving { 250 } else { 100 };
+            let Some(left) = Duration::from_millis(budget).checked_sub(start.elapsed()) else {
+                return false;
+            };
+            if let (Some(at), Some(idle)) = (change, state.idle_at) {
+                if idle.saturating_duration_since(at) >= QUIET {
+                    return true;
+                }
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
     }
 
     /// Number of deliveries so far.
@@ -180,5 +275,96 @@ impl LatestFrame {
 impl Default for LatestFrame {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn frame() -> FrameEvent {
+        FrameEvent::Key {
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        }
+    }
+
+    #[test]
+    fn quiet_requires_a_reaction_and_a_later_idle_delivery() {
+        let image = LatestFrame::new();
+        image.apply(&frame());
+        let start = Instant::now();
+        image.heartbeat();
+        assert!(!image.wait_for_settle(start));
+        let start = Instant::now();
+        image.apply(&frame());
+        std::thread::sleep(Duration::from_millis(50));
+        image.heartbeat();
+        assert!(image.wait_for_settle(start));
+        image.apply(&frame());
+        assert!(!image.wait_for_settle(start));
+    }
+
+    #[test]
+    fn only_repeated_changes_extend_the_normal_budget() {
+        let image = LatestFrame::new();
+        let start = Instant::now() - Duration::from_millis(125);
+        let now = Instant::now();
+        image.apply(&frame());
+        {
+            let mut state = image.lock();
+            state.changed_at = Some(now - Duration::from_millis(70));
+            state.idle_at = Some(now);
+            state.previous_change = Some(start - Duration::from_millis(1));
+        }
+        assert!(!image.wait_for_settle(start));
+        image.lock().previous_change = Some(start);
+        assert!(image.wait_for_settle(start));
+    }
+
+    #[test]
+    fn motion_that_already_existed_cannot_be_a_reaction() {
+        let mut state = State {
+            base: Some((1, 1, vec![0; 4])),
+            ..State::default()
+        };
+        let start = Instant::now();
+        for ms in [260, 180, 100, 20] {
+            state.painted(start - Duration::from_millis(ms));
+        }
+        assert!(state.ongoing_motion(start));
+        assert!(!state.ongoing_motion(start + MOTION_GAP));
+        state.idle_at = Some(start + QUIET);
+        assert!(!state.ongoing_motion(start + QUIET));
+        state.painted(start + Duration::from_millis(70));
+        assert!(!state.ongoing_motion(start + Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn slow_or_isolated_paints_do_not_count_as_ongoing_motion() {
+        let mut state = State {
+            base: Some((1, 1, vec![0; 4])),
+            ..State::default()
+        };
+        let start = Instant::now();
+        for ms in [500, 300, 100] {
+            state.painted(start - Duration::from_millis(ms));
+        }
+        assert!(!state.ongoing_motion(start));
+    }
+
+    #[test]
+    fn interrupted_streams_cannot_certify_an_old_step() {
+        let image = LatestFrame::new();
+        let start = Instant::now();
+        image.apply(&frame());
+        image.apply(&FrameEvent::Paused);
+        image.apply(&frame());
+        std::thread::sleep(Duration::from_millis(50));
+        image.heartbeat();
+        assert!(!image.wait_for_settle(start));
+        image.close();
+        assert!(!image.wait_for_settle(Instant::now()));
     }
 }
